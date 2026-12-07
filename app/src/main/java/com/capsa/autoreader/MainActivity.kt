@@ -1,6 +1,8 @@
+
 package com.capsa.autoreader
 
 import android.Manifest
+import android.app.Dialog
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -31,6 +33,10 @@ import android.text.InputFilter
 import android.text.InputType
 import android.util.Base64
 import android.view.ViewGroup
+import android.webkit.CookieManager
+import android.webkit.WebResourceRequest
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import android.widget.Button
 import android.widget.EditText
 import android.widget.LinearLayout
@@ -68,6 +74,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rbAuto: RadioButton
     private lateinit var rbPkv: RadioButton
     private lateinit var rbIdn: RadioButton
+    private lateinit var tvAuthBadge: TextView
     private lateinit var tvStatus: TextView
 
     private val statusReceiver = object : BroadcastReceiver() {
@@ -216,13 +223,35 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(etServerUrl)
 
+        tvAuthBadge = TextView(this).apply {
+            text = "Sesi Server: Cek..."
+            setTextColor(Color.parseColor("#FBBF24"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(tvAuthBadge)
+
+        val btnLogin = Button(this).apply {
+            text = "1. LOGIN SERVER (WAJIB SEKALI)"
+            setBackgroundColor(Color.parseColor("#F59E0B"))
+            setTextColor(Color.parseColor("#0F172A"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnLogin)
+
         val btnStart = Button(this).apply {
-            text = "MULAI BACA LAYAR OTOMATIS"
+            text = "2. MULAI BACA LAYAR OTOMATIS"
             setBackgroundColor(Color.parseColor("#10B981"))
             setTextColor(Color.parseColor("#052E16"))
             setTypeface(null, Typeface.BOLD)
             val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(52))
-            lp.topMargin = dp(18)
+            lp.topMargin = dp(10)
             layoutParams = lp
         }
         root.addView(btnStart)
@@ -266,6 +295,10 @@ class MainActivity : AppCompatActivity() {
             else -> rgPlatform.check(rbAuto.id)
         }
 
+        btnLogin.setOnClickListener {
+            openLoginDialog()
+        }
+
         btnStart.setOnClickListener {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
                 ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
@@ -284,10 +317,109 @@ class MainActivity : AppCompatActivity() {
             startService(stopIntent)
             tvStatus.text = "Status: Dihentikan."
         }
+
+        updateLoginBadge()
+    }
+
+    private fun updateLoginBadge() {
+        val serverUrl = etServerUrl.text.toString().trim()
+            .trimEnd('/').ifEmpty { ScreenScanService.DEFAULT_BASE_URL }
+        val cookie = CookieManager.getInstance().getCookie(serverUrl).orEmpty()
+        val loggedIn = getSharedPreferences("capsa_prefs", MODE_PRIVATE)
+            .getBoolean("serverLoggedIn", false)
+        if (cookie.isNotBlank() && loggedIn) {
+            tvAuthBadge.text = "Sesi Server: Tersimpan (Siap dipakai)"
+            tvAuthBadge.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            tvAuthBadge.text = "Sesi Server: Belum login — tekan tombol 1 dulu"
+            tvAuthBadge.setTextColor(Color.parseColor("#FBBF24"))
+        }
+    }
+
+    private fun openLoginDialog() {
+        val serverUrl = etServerUrl.text.toString().trim()
+            .trimEnd('/').ifEmpty { ScreenScanService.DEFAULT_BASE_URL }
+
+        val dialog = Dialog(this, android.R.style.Theme_Black_NoTitleBar_Fullscreen)
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#0B1310"))
+        }
+
+        val topBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setBackgroundColor(Color.parseColor("#131F1B"))
+            setPadding(dp(12), dp(10), dp(12), dp(10))
+        }
+        val tvTitle = TextView(this).apply {
+            text = "Login Google lalu tunggu halaman Capsa muncul..."
+            setTextColor(Color.WHITE)
+            textSize = 13f
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val btnClose = Button(this).apply {
+            text = "Tutup"
+            setBackgroundColor(Color.parseColor("#10B981"))
+            setTextColor(Color.parseColor("#052E16"))
+            setTypeface(null, Typeface.BOLD)
+            setOnClickListener {
+                CookieManager.getInstance().flush()
+                updateLoginBadge()
+                dialog.dismiss()
+            }
+        }
+        topBar.addView(tvTitle)
+        topBar.addView(btnClose)
+        box.addView(topBar)
+
+        val webView = WebView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.userAgentString = settings.userAgentString.replace("; wv", "")
+        }
+
+        val cm = CookieManager.getInstance()
+        cm.setAcceptCookie(true)
+        cm.setAcceptThirdPartyCookies(webView, true)
+
+        webView.webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): Boolean = false
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url != null &&
+                    url.startsWith(serverUrl) &&
+                    !url.contains("__cookie_check") &&
+                    !url.contains("applet-auth")
+                ) {
+                    cm.flush()
+                    getSharedPreferences("capsa_prefs", MODE_PRIVATE)
+                        .edit()
+                        .putBoolean("serverLoggedIn", true)
+                        .apply()
+                    tvTitle.text = "Login berhasil! Tekan Tutup lalu tekan 2. MULAI."
+                    updateLoginBadge()
+                }
+            }
+        }
+
+        box.addView(webView)
+        dialog.setContentView(box)
+        dialog.setOnDismissListener {
+            webView.destroy()
+            updateLoginBadge()
+        }
+        dialog.show()
+        webView.loadUrl(serverUrl)
     }
 
     override fun onStart() {
         super.onStart()
+        updateLoginBadge()
         val filter = IntentFilter(ScreenScanService.ACTION_STATUS_BROADCAST)
         ContextCompat.registerReceiver(
             this,
@@ -639,6 +771,11 @@ class ScreenScanService : Service() {
         val conn = (URL("$baseUrl/api/scan-cards").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json")
+            val cookie = CookieManager.getInstance().getCookie(baseUrl)
+            if (!cookie.isNullOrBlank()) {
+                setRequestProperty("Cookie", cookie)
+            }
+            instanceFollowRedirects = false
             connectTimeout = 15000
             readTimeout = 30000
             doOutput = true
@@ -655,6 +792,10 @@ class ScreenScanService : Service() {
         OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
 
         val code = conn.responseCode
+        if (code in 300..399) {
+            conn.disconnect()
+            throw RuntimeException("Server butuh login! Buka APK lalu tekan '1. LOGIN SERVER' dulu.")
+        }
         val stream = (if (code in 200..299) conn.inputStream else conn.errorStream)
             ?: throw RuntimeException("HTTP $code")
         var latestCards = emptyList<String>()
@@ -663,6 +804,9 @@ class ScreenScanService : Service() {
             while (reader.readLine().also { line = it } != null) {
                 val trimmed = line?.trim().orEmpty()
                 if (trimmed.isEmpty()) continue
+                if (trimmed.startsWith("<")) {
+                    throw RuntimeException("Belum login server! Tekan '1. LOGIN SERVER' di APK.")
+                }
                 val obj = JSONObject(trimmed)
                 if (obj.has("error")) {
                     throw RuntimeException(obj.getString("error"))
@@ -685,6 +829,11 @@ class ScreenScanService : Service() {
         val conn = (URL("$baseUrl/api/room/$roomCode/action").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json")
+            val cookie = CookieManager.getInstance().getCookie(baseUrl)
+            if (!cookie.isNullOrBlank()) {
+                setRequestProperty("Cookie", cookie)
+            }
+            instanceFollowRedirects = false
             connectTimeout = 10000
             readTimeout = 10000
             doOutput = true
@@ -697,8 +846,14 @@ class ScreenScanService : Service() {
         }
 
         OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
-        conn.responseCode
+        val code = conn.responseCode
         conn.disconnect()
+        if (code in 300..399) {
+            throw RuntimeException("Kirim kamar ditolak! Tekan '1. LOGIN SERVER' di APK.")
+        }
+        if (code !in 200..299) {
+            throw RuntimeException("Gagal kirim ke kamar (HTTP $code).")
+        }
     }
 
     private fun cleanup() {
@@ -720,3 +875,4 @@ class ScreenScanService : Service() {
         super.onDestroy()
     }
 }
+
