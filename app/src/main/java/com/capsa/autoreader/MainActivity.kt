@@ -1,7 +1,7 @@
-
 package com.capsa.autoreader
 
 import android.Manifest
+import android.app.Activity
 import android.app.Dialog
 import android.app.Notification
 import android.app.NotificationChannel
@@ -508,7 +508,7 @@ class ScreenScanService : Service() {
                 platform = intent.getStringExtra(EXTRA_PLATFORM) ?: "auto"
                 baseUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: DEFAULT_BASE_URL).trimEnd('/')
 
-                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, -1)
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 } else {
@@ -516,13 +516,19 @@ class ScreenScanService : Service() {
                     intent.getParcelableExtra(EXTRA_RESULT_DATA)
                 }
 
-                if (resultCode == -1 || resultData == null) {
+                if (resultCode != Activity.RESULT_OK || resultData == null) {
                     stopSelf()
                     return START_NOT_STICKY
                 }
 
-                startForegroundWithNotif("Aktif: Kamar $roomCode ($slot)")
-                initMediaProjection(resultCode, resultData)
+                try {
+                    startForegroundWithNotif("Aktif: Kamar $roomCode ($slot)")
+                    initMediaProjection(resultCode, resultData)
+                } catch (e: Exception) {
+                    updateStatus("Error izin layar: ${e.message ?: "Gagal memulai"}")
+                    stopSelf()
+                    return START_NOT_STICKY
+                }
             }
         }
         return START_STICKY
@@ -608,6 +614,9 @@ class ScreenScanService : Service() {
             oldReader?.close()
             prevThumb = null
         }
+        mainHandler.postDelayed({
+            if (!isScanning.get()) captureAndSendFrame(force = false)
+        }, 1400L)
     }
 
     private fun initMediaProjection(resultCode: Int, data: Intent) {
@@ -646,6 +655,9 @@ class ScreenScanService : Service() {
         )
 
         startPolling()
+        mainHandler.postDelayed({
+            if (!isScanning.get()) captureAndSendFrame(force = false)
+        }, 2500L)
     }
 
     private fun startPolling() {
@@ -653,14 +665,14 @@ class ScreenScanService : Service() {
             override fun run() {
                 if (imageReader == null) return
                 syncDisplayRotationSize()
-                if (!isScanning.get() && System.currentTimeMillis() - lastScanAt >= 3500L) {
+                if (!isScanning.get() && System.currentTimeMillis() - lastScanAt >= 3200L) {
                     checkFrameChange()
                 }
-                mainHandler.postDelayed(this, 1200L)
+                mainHandler.postDelayed(this, 1100L)
             }
         }
         pollRunnable = r
-        mainHandler.postDelayed(r, 1200L)
+        mainHandler.postDelayed(r, 1100L)
     }
 
     private fun acquireLatestBitmap(): Bitmap? {
@@ -716,7 +728,7 @@ class ScreenScanService : Service() {
         }
         val avgDiff = diffSum.toDouble() / (32 * 18 * 3)
 
-        if (avgDiff > 11.0) {
+        if (avgDiff > 4.5) {
             mainHandler.postDelayed({
                 if (!isScanning.get()) captureAndSendFrame(force = false)
             }, 450L)
@@ -875,4 +887,3 @@ class ScreenScanService : Service() {
         super.onDestroy()
     }
 }
-
