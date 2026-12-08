@@ -17,8 +17,10 @@ import android.content.pm.ServiceInfo
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
+import android.graphics.Paint
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -85,6 +87,7 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
 class MainActivity : AppCompatActivity() {
 
@@ -931,6 +934,15 @@ object LocalCardReader {
         return r > 182 && g > 182 && b > 182 && (maxC - minC) < 42
     }
 
+    private fun isPureCardFaceWhite(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        return r > 202 && g > 202 && b > 202 && (maxC - minC) < 34
+    }
+
     private fun classifyInkPixel(p: Int): Int {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
@@ -946,40 +958,82 @@ object LocalCardReader {
     private fun cropAndZoomCardZone(src: Bitmap, skipTopBanner: Boolean): Bitmap {
         val sw = src.width
         val sh = src.height
-        val step = max(8, min(sw, sh) / 68)
-        val yStart = if (skipTopBanner) (sh * 0.12f).toInt() else 0
-        var minX = sw
-        var maxX = 0
-        var minY = sh
-        var maxY = 0
-        var hits = 0
+        val yStart = if (skipTopBanner) (sh * 0.14f).toInt() else 0
+        val ySpan = (sh - yStart).coerceAtLeast(1)
+        val cols = 48
+        val rows = 44
+        val rowCounts = IntArray(rows)
+        val rowMinX = IntArray(rows) { sw }
+        val rowMaxX = IntArray(rows) { 0 }
 
-        var y = yStart
-        while (y < sh) {
-            var x = 0
-            while (x < sw) {
+        for (r in 0 until rows) {
+            val y = (yStart + ((r + 0.5f) * ySpan / rows)).toInt().coerceIn(0, sh - 1)
+            var cnt = 0
+            for (c in 0 until cols) {
+                val x = (((c + 0.5f) * sw) / cols).toInt().coerceIn(0, sw - 1)
                 if (isStrictCardWhite(src.getPixel(x, y))) {
-                    hits += 1
-                    if (x < minX) minX = x
-                    if (x > maxX) maxX = x
-                    if (y < minY) minY = y
-                    if (y > maxY) maxY = y
+                    cnt += 1
+                    if (x < rowMinX[r]) rowMinX[r] = x
+                    if (x > rowMaxX[r]) rowMaxX[r] = x
                 }
-                x += step
             }
-            y += step
+            rowCounts[r] = cnt
         }
 
-        val pad = max(44, min(sw, sh) / 12)
+        // Find the largest contiguous card-white band (bridges 1 sparse row; ignores tiny chip/lobby buttons)
+        var bestSum = 0
+        var bestR0 = -1
+        var bestR1 = -1
+        var r = 0
+        while (r < rows) {
+            if (rowCounts[r] >= 5) {
+                var end = r
+                var sum = rowCounts[r]
+                var gap = 0
+                var k = r + 1
+                while (k < rows) {
+                    if (rowCounts[k] >= 4) {
+                        sum += rowCounts[k]
+                        end = k
+                        gap = 0
+                    } else {
+                        gap += 1
+                        if (gap > 1) break
+                    }
+                    k += 1
+                }
+                if (sum > bestSum) {
+                    bestSum = sum
+                    bestR0 = r
+                    bestR1 = end
+                }
+                r = k + 1
+            } else {
+                r += 1
+            }
+        }
+
         val cx0: Int
         val cy0: Int
         val cx1: Int
         val cy1: Int
-        if (hits >= 6 && maxX > minX && maxY > minY) {
-            cx0 = (minX - pad).coerceAtLeast(0)
-            cy0 = (minY - pad).coerceAtLeast(yStart)
-            cx1 = (maxX + pad).coerceAtMost(sw)
-            cy1 = (maxY + pad).coerceAtMost(sh)
+        if (bestR0 != -1 && bestSum >= 10) {
+            var bandMinX = sw
+            var bandMaxX = 0
+            for (k in bestR0..bestR1) {
+                if (rowCounts[k] >= 4) {
+                    if (rowMinX[k] < bandMinX) bandMinX = rowMinX[k]
+                    if (rowMaxX[k] > bandMaxX) bandMaxX = rowMaxX[k]
+                }
+            }
+            val padX = max(44, sw / 16)
+            val padY = max(36, sh / 14)
+            val rawY0 = yStart + (bestR0 * ySpan / rows)
+            val rawY1 = yStart + ((bestR1 + 1) * ySpan / rows)
+            cx0 = (bandMinX - padX).coerceAtLeast(0)
+            cx1 = (bandMaxX + padX).coerceAtMost(sw)
+            cy0 = (rawY0 - padY).coerceAtLeast(yStart)
+            cy1 = (rawY1 + padY).coerceAtMost(sh)
         } else {
             cx0 = 0
             cy0 = yStart
@@ -997,8 +1051,8 @@ object LocalCardReader {
             Bitmap.createBitmap(src, cx0, cy0, cw, ch)
         }
 
-        val zoom = min(2.4f, min(2400f / cw.toFloat(), 1280f / ch.toFloat()))
-        if (zoom >= 1.20f) {
+        val zoom = min(2.5f, min(2400f / cw.toFloat(), 1320f / ch.toFloat()))
+        if (zoom >= 1.18f) {
             val zw = (cw * zoom).toInt().coerceAtLeast(cw)
             val zh = (ch * zoom).toInt().coerceAtLeast(ch)
             val zoomed = Bitmap.createScaledBitmap(cropped, zw, zh, true)
@@ -1014,6 +1068,12 @@ object LocalCardReader {
         maxCards: Int,
         skipTopBanner: Boolean
     ): List<String> {
+        if (skipTopBanner && src.width > src.height) {
+            val fastStrip = scanHorizontalCardStrip(src, maxCards)
+            if (fastStrip.size >= 8) {
+                return fastStrip
+            }
+        }
         val bmp = cropAndZoomCardZone(src, skipTopBanner)
         return try {
             scanBitmapDirect(bmp, platform, maxCards)
@@ -1022,10 +1082,397 @@ object LocalCardReader {
         }
     }
 
-    private fun scanBitmapDirect(bmp: Bitmap, platform: String, maxCards: Int): List<String> {
-        val text = runOcrSync(bmp) ?: return emptyList()
-        val rawTokens = mutableListOf<Pair<String, Rect>>()
+    private data class StripSlotMeta(
+        val rankBmp: Bitmap,
+        val suit: String,
+        val suitConf: Float
+    )
 
+    private fun scanHorizontalCardStrip(src: Bitmap, maxCards: Int): List<String> {
+        val sw = src.width
+        val sh = src.height
+        if (sw < 320 || sh < 200) return emptyList()
+
+        // 1. Find pure-white 13-card strip in the lower half of landscape table
+        val ySearchStart = (sh * 0.48f).toInt()
+        val xSampleStep = max(2, sw / 320)
+        val xSamples = ((sw + xSampleStep - 1) / xSampleStep).coerceAtLeast(1)
+        var bestStripY0 = -1
+        var bestStripY1 = -1
+        var bestStripH = 0
+
+        var curY0 = -1
+        var curY1 = -1
+        var gapRows = 0
+        var y = ySearchStart
+        while (y < sh) {
+            var whiteCnt = 0
+            var x = 0
+            while (x < sw) {
+                if (isPureCardFaceWhite(src.getPixel(x, y))) whiteCnt += 1
+                x += xSampleStep
+            }
+            val frac = whiteCnt.toFloat() / xSamples
+            if (frac >= 0.24f) {
+                if (curY0 == -1) curY0 = y
+                curY1 = y
+                gapRows = 0
+            } else if (curY0 != -1) {
+                gapRows += 1
+                if (gapRows > 2) {
+                    val hSpan = curY1 - curY0 + 1
+                    if (hSpan > bestStripH) {
+                        bestStripH = hSpan
+                        bestStripY0 = curY0
+                        bestStripY1 = curY1
+                    }
+                    curY0 = -1
+                }
+            }
+            y += 2
+        }
+        if (curY0 != -1) {
+            val hSpan = curY1 - curY0 + 1
+            if (hSpan > bestStripH) {
+                bestStripH = hSpan
+                bestStripY0 = curY0
+                bestStripY1 = curY1
+            }
+        }
+
+        if (bestStripY0 == -1 || bestStripH < (sh * 0.08f).toInt() || bestStripH > (sh * 0.36f).toInt()) {
+            return emptyList()
+        }
+
+        val stripY0 = (bestStripY0 - 4).coerceAtLeast(0)
+        val stripY1 = (bestStripY1 + 4).coerceAtMost(sh - 1)
+        val stripH = stripY1 - stripY0 + 1
+        val stripPixels = IntArray(sw * stripH)
+        src.getPixels(stripPixels, 0, sw, 0, stripY0, sw, stripH)
+
+        // 2. Segment individual card slices horizontally (handles J/Q/K colorful portraits + dark gaps)
+        val colActive = BooleanArray(sw)
+        val colWhiteSum = IntArray(sw)
+        val totalRows = stripH.coerceAtLeast(1)
+        for (x in 0 until sw) {
+            var wc = 0
+            var brightOrCard = 0
+            for (ry in 0 until stripH) {
+                val p = stripPixels[ry * sw + x]
+                if (isPureCardFaceWhite(p)) wc += 1
+                val r = (p shr 16) and 0xFF
+                val g = (p shr 8) and 0xFF
+                val b = p and 0xFF
+                val lum = (r * 30 + g * 59 + b * 11) / 100
+                if (lum >= 105) brightOrCard += 1
+            }
+            colWhiteSum[x] = wc
+            colActive[x] = (wc.toFloat() / totalRows >= 0.14f) && (brightOrCard.toFloat() / totalRows >= 0.52f)
+        }
+
+        val rawRuns = mutableListOf<IntRange>()
+        var runStart = -1
+        var colGap = 0
+        for (x in 0 until sw) {
+            if (colActive[x]) {
+                if (runStart == -1) runStart = x
+                colGap = 0
+            } else if (runStart != -1) {
+                colGap += 1
+                if (colGap > 2) {
+                    val runEnd = x - colGap
+                    if (runEnd - runStart + 1 >= max(10, (stripH * 0.22f).toInt())) {
+                        rawRuns.add(runStart..runEnd)
+                    }
+                    runStart = -1
+                }
+            }
+        }
+        if (runStart != -1) {
+            val runEnd = sw - 1
+            if (runEnd - runStart + 1 >= max(10, (stripH * 0.22f).toInt())) {
+                rawRuns.add(runStart..runEnd)
+            }
+        }
+
+        if (rawRuns.isEmpty()) return emptyList()
+
+        val singleCardMaxW = (stripH * 1.15f).toInt()
+        val cardSlices = mutableListOf<IntRange>()
+        for (run in rawRuns) {
+            val rw = run.last - run.first + 1
+            if (rw <= singleCardMaxW) {
+                cardSlices.add(run)
+            } else {
+                // Split wide merged block (e.g. overlapping PKV cards) snapping to dark border columns
+                val estCount = (rw.toFloat() / (stripH * 0.52f)).roundToInt().coerceIn(2, 13)
+                val stepF = rw.toFloat() / estCount
+                var prevEdge = run.first
+                for (i in 1 until estCount) {
+                    val ideal = (run.first + i * stepF).toInt()
+                    val searchR = max(4, (stepF * 0.22f).toInt())
+                    var bestX = ideal
+                    var minWhite = Int.MAX_VALUE
+                    for (sx in (ideal - searchR).coerceAtLeast(prevEdge + 8)..(ideal + searchR).coerceAtMost(run.last - 8)) {
+                        if (colWhiteSum[sx] < minWhite) {
+                            minWhite = colWhiteSum[sx]
+                            bestX = sx
+                        }
+                    }
+                    cardSlices.add(prevEdge..bestX)
+                    prevEdge = bestX + 1
+                }
+                if (run.last - prevEdge >= 8) {
+                    cardSlices.add(prevEdge..run.last)
+                }
+            }
+        }
+
+        if (cardSlices.size < 8) return emptyList()
+
+        // 3. Extract isolated top-left rank glyph + clipped suit for every card slice
+        val slots = mutableListOf<StripSlotMeta?>()
+        val rankTargetH = 64
+        val rankMaxW = 72
+
+        for (slice in cardSlices.take(maxCards)) {
+            val cw = slice.last - slice.first + 1
+            // Refine card top row inside this slice
+            var cardTop = 0
+            for (ry in 0 until stripH / 2) {
+                var wc = 0
+                for (x in slice) {
+                    if (isPureCardFaceWhite(stripPixels[ry * sw + x])) wc += 1
+                }
+                if (wc.toFloat() / cw >= 0.35f) {
+                    cardTop = ry
+                    break
+                }
+            }
+
+            val cornerW = min((cw * 0.86f).toInt(), (stripH * 0.34f).toInt()).coerceAtLeast(10)
+            val cornerX0 = (slice.first + 2).coerceAtMost(sw - 1)
+            val cornerX1 = (slice.first + cornerW).coerceAtMost(min(slice.last, sw - 1))
+            val ry0 = (cardTop + 1).coerceAtMost(stripH - 1)
+            val ry1 = (cardTop + (stripH * 0.38f).toInt()).coerceAtMost(stripH - 1)
+            if (cornerX1 - cornerX0 < 6 || ry1 - ry0 < 8) {
+                slots.add(null)
+                continue
+            }
+
+            // Column ink profile across rank zone (trims stray face-card frame on right)
+            val cW = cornerX1 - cornerX0 + 1
+            val cInk = IntArray(cW)
+            for (ry in ry0..ry1) {
+                val off = ry * sw
+                for (x in cornerX0..cornerX1) {
+                    if (classifyInkPixel(stripPixels[off + x]) != 0) {
+                        cInk[x - cornerX0] += 1
+                    }
+                }
+            }
+
+            var inkFirstCol = -1
+            var inkLastCol = -1
+            var emptyCols = 0
+            val minGapToTrim = max(4, (stripH * 0.045f).toInt())
+            val minWidthBeforeTrim = max(6, (stripH * 0.14f).toInt())
+            for (c in 0 until cW) {
+                if (cInk[c] >= 2) {
+                    if (inkFirstCol == -1) inkFirstCol = c
+                    inkLastCol = c
+                    emptyCols = 0
+                } else if (inkFirstCol != -1) {
+                    emptyCols += 1
+                    if ((inkLastCol - inkFirstCol + 1) >= minWidthBeforeTrim && emptyCols >= minGapToTrim) {
+                        break
+                    }
+                }
+            }
+            if (inkFirstCol == -1 || inkLastCol <= inkFirstCol) {
+                slots.add(null)
+                continue
+            }
+
+            val rx0 = cornerX0 + inkFirstCol
+            val rx1 = cornerX0 + inkLastCol
+            var rTop = -1
+            var rBot = -1
+            var rankRed = 0
+            var rankDark = 0
+            var rankBlue = 0
+            for (ry in ry0..ry1) {
+                val off = ry * sw
+                var rowHits = 0
+                for (x in rx0..rx1) {
+                    val cls = classifyInkPixel(stripPixels[off + x])
+                    if (cls != 0) {
+                        rowHits += 1
+                        when (cls) {
+                            1 -> rankRed += 1
+                            3 -> rankBlue += 1
+                            else -> rankDark += 1
+                        }
+                    }
+                }
+                if (rowHits >= 1) {
+                    if (rTop == -1) rTop = ry
+                    rBot = ry
+                } else if (rTop != -1 && rBot - rTop >= max(6, stripH / 16)) {
+                    break
+                }
+            }
+            if (rTop == -1 || rBot - rTop < 5 || rankRed + rankDark + rankBlue < 4) {
+                slots.add(null)
+                continue
+            }
+
+            val rankBox = Rect(rx0, rTop, rx1, rBot)
+            val rankIsBlue = rankBlue > rankRed && rankBlue > rankDark
+            val rankIsRed = rankRed > rankDark && !rankIsBlue
+            val suitRes = detectSuitBelowBox(
+                stripPixels,
+                sw,
+                stripH,
+                rankBox,
+                rankIsRed,
+                rankIsBlue,
+                maxRightX = cornerX1
+            )
+            if (suitRes == null) {
+                slots.add(null)
+                continue
+            }
+
+            // Build crisp pure-black-on-pure-white scaled rank tile
+            val gw = (rx1 - rx0 + 1).coerceAtLeast(2)
+            val gh = (rBot - rTop + 1).coerceAtLeast(2)
+            val rawGlyph = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
+            for (gy in 0 until gh) {
+                val srcOff = (rTop + gy) * sw + rx0
+                for (gx in 0 until gw) {
+                    rawGlyph.setPixel(
+                        gx,
+                        gy,
+                        if (classifyInkPixel(stripPixels[srcOff + gx]) != 0) Color.BLACK else Color.WHITE
+                    )
+                }
+            }
+            val scale = min(rankTargetH.toFloat() / gh, rankMaxW.toFloat() / gw)
+            val tw = (gw * scale).roundToInt().coerceIn(8, rankMaxW)
+            val th = (gh * scale).roundToInt().coerceIn(16, rankTargetH)
+            val scaledGlyph = Bitmap.createScaledBitmap(rawGlyph, tw, th, true)
+            rawGlyph.recycle()
+
+            slots.add(StripSlotMeta(scaledGlyph, suitRes.first, suitRes.second))
+        }
+
+        val validCount = slots.count { it != null }
+        if (validCount < 8) {
+            slots.forEach { it?.rankBmp?.recycle() }
+            return emptyList()
+        }
+
+        // 4. OCR all valid slots together in one clean horizontal 13-slot banner (~35ms)
+        val slotPitch = 116
+        val slotW = 100
+        val bannerH = 124
+        val bannerW = slots.size * slotPitch + 24
+        val banner = Bitmap.createBitmap(bannerW, bannerH, Bitmap.Config.ARGB_8888)
+        banner.eraseColor(Color.WHITE)
+        val bannerCanvas = Canvas(banner)
+
+        for (i in slots.indices) {
+            val meta = slots[i] ?: continue
+            val dx = 12 + i * slotPitch + (slotW - meta.rankBmp.width) / 2
+            val dy = (bannerH - meta.rankBmp.height) / 2
+            bannerCanvas.drawBitmap(meta.rankBmp, dx.toFloat(), dy.toFloat(), null)
+        }
+
+        val bannerText = try {
+            runOcrSync(banner)
+        } finally {
+            banner.recycle()
+        }
+
+        val slotRank = arrayOfNulls<String>(slots.size)
+        if (bannerText != null) {
+            val slotPieces = Array(slots.size) { mutableListOf<Pair<Int, String>>() }
+            for (block in bannerText.textBlocks) {
+                for (line in block.lines) {
+                    for (elem in line.elements) {
+                        val box = elem.boundingBox ?: continue
+                        val slotIdx = ((box.centerX() - 12) / slotPitch)
+                        if (slotIdx in slots.indices) {
+                            val txt = elem.text.trim().uppercase()
+                            if (txt.isNotEmpty()) {
+                                slotPieces[slotIdx].add(box.left to txt)
+                            }
+                        }
+                    }
+                }
+            }
+            for (i in slots.indices) {
+                if (slotPieces[i].isEmpty()) continue
+                val joined = slotPieces[i].sortedBy { it.first }.joinToString("") { it.second }
+                slotRank[i] = normalizeRankToken(joined)
+            }
+        }
+
+        // 5. Fallback with "8 <glyph>" anchor mini-tile for any missed solo card
+        val anchorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            color = Color.BLACK
+            textSize = 66f
+            typeface = Typeface.DEFAULT_BOLD
+        }
+        for (i in slots.indices) {
+            val meta = slots[i] ?: continue
+            if (slotRank[i] != null) continue
+            val mini = Bitmap.createBitmap(210, 116, Bitmap.Config.ARGB_8888)
+            mini.eraseColor(Color.WHITE)
+            val mc = Canvas(mini)
+            mc.drawText("8", 22f, 84f, anchorPaint)
+            val gx = 104f + (84 - meta.rankBmp.width) / 2f
+            val gy = (116 - meta.rankBmp.height) / 2f
+            mc.drawBitmap(meta.rankBmp, gx, gy, null)
+            val miniText = try {
+                runOcrSync(mini)
+            } finally {
+                mini.recycle()
+            }
+            if (miniText != null) {
+                val pieces = mutableListOf<Pair<Int, String>>()
+                for (block in miniText.textBlocks) {
+                    for (line in block.lines) {
+                        for (elem in line.elements) {
+                            val b = elem.boundingBox ?: continue
+                            if (b.centerX() >= 86) {
+                                pieces.add(b.left to elem.text.trim().uppercase())
+                            }
+                        }
+                    }
+                }
+                if (pieces.isNotEmpty()) {
+                    val joined = pieces.sortedBy { it.first }.joinToString("") { it.second }
+                    slotRank[i] = normalizeRankToken(joined)
+                }
+            }
+        }
+
+        val finalList = linkedSetOf<String>()
+        for (i in slots.indices) {
+            val meta = slots[i]
+            val rk = slotRank[i]
+            if (meta != null && rk != null) {
+                finalList.add(rk + meta.suit)
+            }
+            meta?.rankBmp?.recycle()
+        }
+        return finalList.take(maxCards)
+    }
+
+    private fun extractTokensFromText(text: Text): List<Pair<String, Rect>> {
+        val rawTokens = mutableListOf<Pair<String, Rect>>()
         for (block in text.textBlocks) {
             for (line in block.lines) {
                 val atoms = mutableListOf<Pair<String, Rect>>()
@@ -1088,18 +1535,16 @@ object LocalCardReader {
                 }
             }
         }
+        return rawTokens
+    }
 
-        if (rawTokens.isEmpty()) return emptyList()
-
-        val w = bmp.width
-        val h = bmp.height
-        val pixels = IntArray(w * h)
-        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
-
+    private fun evaluateTokens(
+        rawTokens: List<Pair<String, Rect>>,
+        pixels: IntArray,
+        w: Int,
+        h: Int
+    ): List<Candidate> {
         val candidates = mutableListOf<Candidate>()
-        var sumBh = 0
-        var validBhCount = 0
-
         for ((rank, box) in rawTokens) {
             val bh = box.height()
             val bw = box.width()
@@ -1140,12 +1585,46 @@ object LocalCardReader {
             val detected = detectSuitBelowBox(pixels, w, h, box, rankIsRed, rankIsBlue) ?: continue
             val (suit, conf) = detected
             candidates.add(Candidate(rank + suit, conf, box.centerX(), box.centerY()))
-            sumBh += bh
-            validBhCount += 1
+        }
+        return candidates
+    }
+
+    private fun scanBitmapDirect(bmp: Bitmap, platform: String, maxCards: Int): List<String> {
+        val w = bmp.width
+        val h = bmp.height
+        val pixels = IntArray(w * h)
+        bmp.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        val allCandidates = mutableListOf<Candidate>()
+
+        val pass1Text = runOcrSync(bmp)
+        if (pass1Text != null) {
+            allCandidates.addAll(evaluateTokens(extractTokensFromText(pass1Text), pixels, w, h))
         }
 
-        val rowStep = max(36, if (validBhCount > 0) ((sumBh.toFloat() / validBhCount) * 1.45f).toInt() else 52)
-        val ordered = candidates.sortedWith(compareBy<Candidate>({ it.cy / rowStep }, { it.cx }))
+        val quickUnique = allCandidates.map { it.code }.toSet().size
+        if (quickUnique < maxCards && w * h <= 4_200_000) {
+            val inkPixels = IntArray(w * h)
+            val black = Color.BLACK
+            val white = Color.WHITE
+            for (i in pixels.indices) {
+                inkPixels[i] = if (classifyInkPixel(pixels[i]) != 0) black else white
+            }
+            val inkBmp = Bitmap.createBitmap(inkPixels, w, h, Bitmap.Config.ARGB_8888)
+            val pass2Text = try {
+                runOcrSync(inkBmp)
+            } finally {
+                inkBmp.recycle()
+            }
+            if (pass2Text != null) {
+                allCandidates.addAll(evaluateTokens(extractTokensFromText(pass2Text), pixels, w, h))
+            }
+        }
+
+        if (allCandidates.isEmpty()) return emptyList()
+
+        val rowStep = max(36, h / 14)
+        val ordered = allCandidates.sortedWith(compareBy<Candidate>({ it.cy / rowStep }, { it.cx }))
         val byCode = linkedMapOf<String, Candidate>()
         for (c in ordered) {
             val existing = byCode[c.code]
@@ -1162,7 +1641,8 @@ object LocalCardReader {
         h: Int,
         box: Rect,
         rankIsRed: Boolean,
-        rankIsBlue: Boolean
+        rankIsBlue: Boolean,
+        maxRightX: Int = w - 1
     ): Pair<String, Float>? {
         val rh = max(box.height(), 12)
         val rw = max(box.width(), 10)
@@ -1170,7 +1650,7 @@ object LocalCardReader {
         val halfW = max((rh * 0.48f).toInt(), (rw * 0.56f).toInt())
 
         val sx0 = (cx - halfW).coerceAtLeast(0)
-        val sx1 = (cx + halfW).coerceAtMost(w - 1)
+        val sx1 = (cx + halfW).coerceAtMost(min(w - 1, maxRightX))
         val sy0 = (box.bottom + 1).coerceAtMost(h - 1)
         val sy1 = (box.bottom + (rh * 1.25f).toInt()).coerceAtMost(h - 1)
         if (sx1 - sx0 < 5 || sy1 - sy0 < 5) return null
@@ -1721,7 +2201,7 @@ class ScreenScanService : Service() {
         val metrics = getRealDisplayMetrics()
         lastDisplayW = metrics.widthPixels
         lastDisplayH = metrics.heightPixels
-        val scale = minOf(1f, 1600f / maxOf(metrics.widthPixels, metrics.heightPixels).toFloat())
+        val scale = minOf(1f, 1920f / maxOf(metrics.widthPixels, metrics.heightPixels).toFloat())
         val w = ((metrics.widthPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
         val h = ((metrics.heightPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
         return w to h
