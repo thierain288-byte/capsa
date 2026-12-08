@@ -22,6 +22,7 @@ import android.graphics.Matrix
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
 import android.media.ImageReader
@@ -33,11 +34,17 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
 import android.util.Base64
+import android.util.DisplayMetrics
+import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -102,6 +109,7 @@ class MainActivity : AppCompatActivity() {
 
     @Volatile
     private var activeEngineMode: String = "local"
+    private var overlayPrompted: Boolean = false
     private var pendingFileCallback: ValueCallback<Array<Uri>>? = null
 
     private val statusReceiver = object : BroadcastReceiver() {
@@ -113,6 +121,12 @@ class MainActivity : AppCompatActivity() {
 
     private val notifPermLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
+    ) {
+        ensureOverlayThenCapture()
+    }
+
+    private val overlayPermLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
     ) {
         requestScreenCapture()
     }
@@ -423,7 +437,7 @@ class MainActivity : AppCompatActivity() {
             ) {
                 notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
             } else {
-                requestScreenCapture()
+                ensureOverlayThenCapture()
             }
         }
 
@@ -700,6 +714,27 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun ensureOverlayThenCapture() {
+        if (!Settings.canDrawOverlays(this) && !overlayPrompted) {
+            overlayPrompted = true
+            Toast.makeText(
+                this,
+                "Aktifkan 'Tampil di atas aplikasi lain' agar Koin Mengambang muncul!",
+                Toast.LENGTH_LONG
+            ).show()
+            try {
+                val intent = Intent(
+                    Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+                    Uri.parse("package:$packageName")
+                )
+                overlayPermLauncher.launch(intent)
+                return
+            } catch (_: Exception) {
+            }
+        }
+        requestScreenCapture()
+    }
+
     private fun requestScreenCapture() {
         val mpm = getSystemService(MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
         screenCaptureLauncher.launch(mpm.createScreenCaptureIntent())
@@ -777,15 +812,16 @@ object LocalCardReader {
         src: Bitmap,
         platform: String,
         maxCards: Int,
-        preferredDeg: Int
+        preferredDeg: Int,
+        allowFallbackRotations: Boolean = true
     ): Pair<List<String>, Int> {
         val firstBmp = rotateBitmap(src, preferredDeg)
         val firstRes = try {
-            scanSingleOrientation(firstBmp, platform, maxCards)
+            scanSingleOrientation(firstBmp, platform, maxCards, skipTopBanner = true)
         } finally {
             if (firstBmp !== src) firstBmp.recycle()
         }
-        if (firstRes.size >= 3) {
+        if (firstRes.size >= 3 || !allowFallbackRotations) {
             return firstRes to preferredDeg
         }
         var bestList = firstRes
@@ -794,7 +830,7 @@ object LocalCardReader {
             if (deg == preferredDeg) continue
             val rotated = rotateBitmap(src, deg)
             val res = try {
-                scanSingleOrientation(rotated, platform, maxCards)
+                scanSingleOrientation(rotated, platform, maxCards, skipTopBanner = true)
             } finally {
                 if (rotated !== src) rotated.recycle()
             }
@@ -802,7 +838,7 @@ object LocalCardReader {
                 bestList = res
                 bestDeg = deg
             }
-            if (bestList.size >= 5) break
+            if (bestList.size >= 4) break
         }
         return bestList to bestDeg
     }
@@ -813,7 +849,7 @@ object LocalCardReader {
         maxCards: Int,
         allowRotated: Boolean = false
     ): List<String> {
-        val best = scanSingleOrientation(src, platform, maxCards)
+        val best = scanSingleOrientation(src, platform, maxCards, skipTopBanner = false)
         if (best.size >= 5 || !allowRotated) {
             return best
         }
@@ -821,7 +857,7 @@ object LocalCardReader {
         for (deg in intArrayOf(90, 270)) {
             val rotated = rotateBitmap(src, deg)
             val res = try {
-                scanSingleOrientation(rotated, platform, maxCards)
+                scanSingleOrientation(rotated, platform, maxCards, skipTopBanner = false)
             } finally {
                 if (rotated !== src) rotated.recycle()
             }
@@ -833,7 +869,7 @@ object LocalCardReader {
         if (topList.isEmpty()) {
             val rot180 = rotateBitmap(src, 180)
             val res180 = try {
-                scanSingleOrientation(rot180, platform, maxCards)
+                scanSingleOrientation(rot180, platform, maxCards, skipTopBanner = false)
             } finally {
                 if (rot180 !== src) rot180.recycle()
             }
@@ -867,7 +903,7 @@ object LocalCardReader {
         val clean = raw.trim().uppercase().replace(".", "").replace(",", "")
         if (clean.isEmpty() || clean.startsWith("+") || clean.startsWith("-")) return null
         return when (clean) {
-            "10", "IO", "I0", "L0", "1O" -> "10"
+            "10", "IO", "I0", "L0", "1O", "T" -> "10"
             "A" -> "A"
             "K" -> "K"
             "Q", "O", "0" -> "Q"
@@ -883,38 +919,155 @@ object LocalCardReader {
         val b = p and 0xFF
         val maxC = max(r, max(g, b))
         val minC = min(r, min(g, b))
-        return r > 150 && g > 150 && b > 150 && (maxC - minC) < 68
+        return r > 152 && g > 152 && b > 152 && (maxC - minC) < 66
+    }
+
+    private fun isStrictCardWhite(p: Int): Boolean {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
+        return r > 182 && g > 182 && b > 182 && (maxC - minC) < 42
     }
 
     private fun classifyInkPixel(p: Int): Int {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
-        if (r > 112 && r - g > 28 && r - b > 28) return 1 // Red (H/D)
+        if (r > 105 && r - g > 24 && r - b > 24) return 1 // Red (H/D)
         val lum = (r * 30 + g * 59 + b * 11) / 100
-        if (lum < 142) return 2 // Black/Dark (S/C)
-        if (g > r + 18 && g > b + 10 && lum < 175) return 2 // Green club (IDNPoker)
+        if (b > r + 26 && b > g + 12 && lum < 175) return 3 // Blue Diamond (4-color deck)
+        if (lum < 146) return 2 // Black/Dark (S/C)
+        if (g > r + 18 && g > b + 10 && lum < 178) return 2 // Green Club (4-color deck)
         return 0
     }
 
-    private fun scanSingleOrientation(bmp: Bitmap, platform: String, maxCards: Int): List<String> {
+    private fun cropAndZoomCardZone(src: Bitmap, skipTopBanner: Boolean): Bitmap {
+        val sw = src.width
+        val sh = src.height
+        val step = max(8, min(sw, sh) / 68)
+        val yStart = if (skipTopBanner) (sh * 0.12f).toInt() else 0
+        var minX = sw
+        var maxX = 0
+        var minY = sh
+        var maxY = 0
+        var hits = 0
+
+        var y = yStart
+        while (y < sh) {
+            var x = 0
+            while (x < sw) {
+                if (isStrictCardWhite(src.getPixel(x, y))) {
+                    hits += 1
+                    if (x < minX) minX = x
+                    if (x > maxX) maxX = x
+                    if (y < minY) minY = y
+                    if (y > maxY) maxY = y
+                }
+                x += step
+            }
+            y += step
+        }
+
+        val pad = max(44, min(sw, sh) / 12)
+        val cx0: Int
+        val cy0: Int
+        val cx1: Int
+        val cy1: Int
+        if (hits >= 6 && maxX > minX && maxY > minY) {
+            cx0 = (minX - pad).coerceAtLeast(0)
+            cy0 = (minY - pad).coerceAtLeast(yStart)
+            cx1 = (maxX + pad).coerceAtMost(sw)
+            cy1 = (maxY + pad).coerceAtMost(sh)
+        } else {
+            cx0 = 0
+            cy0 = yStart
+            cx1 = sw
+            cy1 = sh
+        }
+
+        val cw = cx1 - cx0
+        val ch = cy1 - cy0
+        if (cw < 90 || ch < 60) return src
+
+        val cropped = if (cx0 == 0 && cy0 == 0 && cw == sw && ch == sh) {
+            src
+        } else {
+            Bitmap.createBitmap(src, cx0, cy0, cw, ch)
+        }
+
+        val zoom = min(2.4f, min(2400f / cw.toFloat(), 1280f / ch.toFloat()))
+        if (zoom >= 1.20f) {
+            val zw = (cw * zoom).toInt().coerceAtLeast(cw)
+            val zh = (ch * zoom).toInt().coerceAtLeast(ch)
+            val zoomed = Bitmap.createScaledBitmap(cropped, zw, zh, true)
+            if (cropped !== src) cropped.recycle()
+            return zoomed
+        }
+        return cropped
+    }
+
+    private fun scanSingleOrientation(
+        src: Bitmap,
+        platform: String,
+        maxCards: Int,
+        skipTopBanner: Boolean
+    ): List<String> {
+        val bmp = cropAndZoomCardZone(src, skipTopBanner)
+        return try {
+            scanBitmapDirect(bmp, platform, maxCards)
+        } finally {
+            if (bmp !== src) bmp.recycle()
+        }
+    }
+
+    private fun scanBitmapDirect(bmp: Bitmap, platform: String, maxCards: Int): List<String> {
         val text = runOcrSync(bmp) ?: return emptyList()
         val rawTokens = mutableListOf<Pair<String, Rect>>()
 
         for (block in text.textBlocks) {
             for (line in block.lines) {
-                val elems = line.elements
+                val atoms = mutableListOf<Pair<String, Rect>>()
+                for (elem in line.elements) {
+                    val elemTxt = elem.text.trim().uppercase()
+                    val elemBox = elem.boundingBox ?: continue
+                    val singleNormalized = normalizeRankToken(elemTxt)
+                    if (elemTxt.length <= 2 && singleNormalized != null) {
+                        atoms.add(singleNormalized to elemBox)
+                        continue
+                    }
+                    val syms = elem.symbols
+                    if (syms.isNotEmpty()) {
+                        for (sym in syms) {
+                            val sBox = sym.boundingBox ?: continue
+                            val sTxt = sym.text.trim().uppercase()
+                            if (sTxt.isNotEmpty()) {
+                                atoms.add(sTxt to sBox)
+                            }
+                        }
+                    } else if (elemTxt.length in 2..8) {
+                        val n = elemTxt.length
+                        val sliceW = max(1, elemBox.width() / n)
+                        for (i in 0 until n) {
+                            val ch = elemTxt[i].toString()
+                            val l = elemBox.left + i * sliceW
+                            val r = if (i == n - 1) elemBox.right else (l + sliceW)
+                            atoms.add(ch to Rect(l, elemBox.top, r, elemBox.bottom))
+                        }
+                    }
+                }
+
                 var idx = 0
-                while (idx < elems.size) {
-                    val cur = elems[idx]
-                    val curBox = cur.boundingBox
-                    val curTxt = cur.text.trim().uppercase()
-                    if (curBox != null && (curTxt == "1" || curTxt == "I" || curTxt == "L") && idx + 1 < elems.size) {
-                        val next = elems[idx + 1]
-                        val nextBox = next.boundingBox
-                        val nextTxt = next.text.trim().uppercase()
-                        if (nextBox != null && (nextTxt == "0" || nextTxt == "O") &&
-                            nextBox.left - curBox.right in -4..(curBox.height() * 0.6f).toInt()
+                while (idx < atoms.size) {
+                    val (curTxt, curBox) = atoms[idx]
+                    if ((curTxt == "1" || curTxt == "I" || curTxt == "L") && idx + 1 < atoms.size) {
+                        val (nextTxt, nextBox) = atoms[idx + 1]
+                        val maxGap = max(5, (curBox.height() * 0.50f).toInt())
+                        val maxDy = max(6, (curBox.height() * 0.45f).toInt())
+                        if ((nextTxt == "0" || nextTxt == "O") &&
+                            nextBox.left - curBox.right in -4..maxGap &&
+                            abs(nextBox.centerY() - curBox.centerY()) <= maxDy
                         ) {
                             val merged = Rect(
                                 min(curBox.left, nextBox.left),
@@ -927,11 +1080,9 @@ object LocalCardReader {
                             continue
                         }
                     }
-                    if (curBox != null) {
-                        val rank = normalizeRankToken(curTxt)
-                        if (rank != null) {
-                            rawTokens.add(rank to curBox)
-                        }
+                    val rank = normalizeRankToken(curTxt)
+                    if (rank != null) {
+                        rawTokens.add(rank to curBox)
                     }
                     idx += 1
                 }
@@ -946,24 +1097,28 @@ object LocalCardReader {
         bmp.getPixels(pixels, 0, w, 0, 0, w, h)
 
         val candidates = mutableListOf<Candidate>()
+        var sumBh = 0
+        var validBhCount = 0
+
         for ((rank, box) in rawTokens) {
             val bh = box.height()
             val bw = box.width()
-            if (bh < 8 || bh > (h * 0.25f).toInt() || bw <= 2) continue
+            if (bh < 10 || bh > (h * 0.38f).toInt() || bw < 3) continue
 
-            // Check white card corner background & colored rank ink
-            val padX0 = (box.left - 4).coerceAtLeast(0)
-            val padX1 = (box.right + 4).coerceAtMost(w - 1)
-            val padY0 = (box.top - 4).coerceAtLeast(0)
-            val padY1 = (box.bottom + 4).coerceAtMost(h - 1)
+            // Check white card face inside/beside/below the corner rank (avoids dark table/PKV frame)
+            val bgX0 = (box.left - 1).coerceAtLeast(0)
+            val bgX1 = (box.right + max(5, (bh * 0.65f).toInt())).coerceAtMost(w - 1)
+            val bgY0 = box.top.coerceAtLeast(0)
+            val bgY1 = (box.bottom + max(5, (bh * 0.85f).toInt())).coerceAtMost(h - 1)
             var whiteCnt = 0
             var totalBg = 0
             var rankRed = 0
             var rankDark = 0
+            var rankBlue = 0
 
-            for (y in padY0..padY1) {
+            for (y in bgY0..bgY1) {
                 val rowOff = y * w
-                for (x in padX0..padX1) {
+                for (x in bgX0..bgX1) {
                     val p = pixels[rowOff + x]
                     totalBg += 1
                     if (isWhiteCardPixel(p)) whiteCnt += 1
@@ -971,22 +1126,26 @@ object LocalCardReader {
                         when (classifyInkPixel(p)) {
                             1 -> rankRed += 1
                             2 -> rankDark += 1
+                            3 -> rankBlue += 1
                         }
                     }
                 }
             }
 
-            if (totalBg == 0 || whiteCnt.toFloat() / totalBg < 0.28f) continue
-            if (rankRed + rankDark < max(3, (bw * bh) / 28)) continue
-            val rankIsRed = rankRed > rankDark
+            if (totalBg == 0 || whiteCnt.toFloat() / totalBg < 0.22f) continue
+            if (rankRed + rankDark + rankBlue < max(3, (bw * bh) / 30)) continue
+            val rankIsBlue = rankBlue > rankRed && rankBlue > rankDark
+            val rankIsRed = rankRed > rankDark && !rankIsBlue
 
-            val detected = detectSuitBelowBox(pixels, w, h, box, rankIsRed) ?: continue
+            val detected = detectSuitBelowBox(pixels, w, h, box, rankIsRed, rankIsBlue) ?: continue
             val (suit, conf) = detected
             candidates.add(Candidate(rank + suit, conf, box.centerX(), box.centerY()))
+            sumBh += bh
+            validBhCount += 1
         }
 
-        // Deduplicate spatial clusters & deck codes, preserving top-to-bottom left-to-right order
-        val ordered = candidates.sortedWith(compareBy<Candidate>({ it.cy / 40 }, { it.cx }))
+        val rowStep = max(36, if (validBhCount > 0) ((sumBh.toFloat() / validBhCount) * 1.45f).toInt() else 52)
+        val ordered = candidates.sortedWith(compareBy<Candidate>({ it.cy / rowStep }, { it.cx }))
         val byCode = linkedMapOf<String, Candidate>()
         for (c in ordered) {
             val existing = byCode[c.code]
@@ -1002,24 +1161,27 @@ object LocalCardReader {
         w: Int,
         h: Int,
         box: Rect,
-        rankIsRed: Boolean
+        rankIsRed: Boolean,
+        rankIsBlue: Boolean
     ): Pair<String, Float>? {
         val rh = max(box.height(), 12)
         val rw = max(box.width(), 10)
         val cx = box.centerX()
-        val halfW = max((rh * 0.65f).toInt(), (rw * 0.60f).toInt())
+        val halfW = max((rh * 0.48f).toInt(), (rw * 0.56f).toInt())
 
         val sx0 = (cx - halfW).coerceAtLeast(0)
         val sx1 = (cx + halfW).coerceAtMost(w - 1)
         val sy0 = (box.bottom + 1).coerceAtMost(h - 1)
-        val sy1 = (box.bottom + (rh * 1.45f).toInt()).coerceAtMost(h - 1)
+        val sy1 = (box.bottom + (rh * 1.25f).toInt()).coerceAtMost(h - 1)
         if (sx1 - sx0 < 5 || sy1 - sy0 < 5) return null
 
-        // Isolate first contiguous ink band directly below rank (avoids giant center pip)
+        // Isolate first contiguous ink band directly below rank (stops cleanly before giant center pip)
         var inkStartY = -1
         var inkEndY = -1
         var emptyStreak = 0
         var activeRows = 0
+        val maxSuitBandH = max(14, (rh * 1.02f).toInt())
+        val minActiveBeforeBreak = max(3, (rh * 0.25f).toInt())
 
         for (y in sy0..sy1) {
             val rowOff = y * w
@@ -1033,9 +1195,10 @@ object LocalCardReader {
                 inkEndY = y
                 activeRows += 1
                 emptyStreak = 0
+                if (inkEndY - inkStartY >= maxSuitBandH) break
             } else if (inkStartY != -1) {
                 emptyStreak += 1
-                if (activeRows >= 4 && emptyStreak >= 2) break
+                if (activeRows >= minActiveBeforeBreak && emptyStreak >= 2) break
             }
         }
 
@@ -1047,6 +1210,7 @@ object LocalCardReader {
         val colCounts = IntArray(bandW)
         var redCnt = 0
         var darkCnt = 0
+        var blueCnt = 0
 
         for (y in inkStartY..inkEndY) {
             val rowOff = y * w
@@ -1054,14 +1218,21 @@ object LocalCardReader {
                 val cls = classifyInkPixel(pixels[rowOff + x])
                 if (cls != 0) {
                     colCounts[x - sx0] += 1
-                    if (cls == 1) redCnt += 1 else darkCnt += 1
+                    when (cls) {
+                        1 -> redCnt += 1
+                        3 -> blueCnt += 1
+                        else -> darkCnt += 1
+                    }
                 }
             }
         }
 
-        if (redCnt + darkCnt < 8) return null
+        if (redCnt + darkCnt + blueCnt < 8) return null
+        if (rankIsBlue || blueCnt >= max(6, (redCnt + darkCnt) * 2)) {
+            return "D" to 0.96f
+        }
         val suitIsRed = redCnt >= darkCnt
-        if (suitIsRed != rankIsRed && abs(redCnt - darkCnt) > 3) return null
+        if (suitIsRed != rankIsRed && abs(redCnt - darkCnt) > max(4, (redCnt + darkCnt) / 3)) return null
 
         // Find tightest horizontal core around center peak column
         var peakCol = bandW / 2
@@ -1105,7 +1276,7 @@ object LocalCardReader {
 
         val suitW = cRight - cLeft + 1
         val suitH = bandH
-        if (suitW < 5 || suitH < 5 || suitW > (rh * 1.8f).toInt()) return null
+        if (suitW < 5 || suitH < 5 || suitW > (rh * 1.65f).toInt()) return null
 
         val spans = FloatArray(suitH)
         val runsPerRow = IntArray(suitH)
@@ -1262,8 +1433,16 @@ class ScreenScanService : Service() {
     private var lastScanAt = 0L
     private var lastCardsCount = 0
     private var preferredRotationDeg = 0
+    private var rotationLocked = false
+    private var lastAltRotTryAt = 0L
     private var lastSentSignature = ""
     private val isScanning = AtomicBoolean(false)
+    @Volatile private var isPausedByUser = false
+
+    private var windowManager: WindowManager? = null
+    private var floatingCoinView: TextView? = null
+    private var floatingCoinParams: WindowManager.LayoutParams? = null
+    private var coinBgDrawable: GradientDrawable? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -1279,6 +1458,8 @@ class ScreenScanService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_SCAN_NOW -> {
+                isPausedByUser = false
+                updateFloatingCoin(lastCardsCount)
                 if (!isScanning.get()) {
                     captureAndSendFrame(force = true)
                 }
@@ -1305,9 +1486,10 @@ class ScreenScanService : Service() {
                 }
 
                 try {
-                    val modeLabel = if (scanEngine == "local") "Lokal Tanpa Limit" else "AI Server"
+                    val modeLabel = if (scanEngine == "local") "Lokal Cepat" else "AI Server"
                     startForegroundWithNotif("Aktif ($modeLabel): Kamar $roomCode ($slot)")
                     initMediaProjection(resultCode, resultData)
+                    showFloatingCoin()
                 } catch (e: Exception) {
                     updateStatus("Error izin layar: ${e.message ?: "Gagal memulai"}")
                     stopSelf()
@@ -1321,6 +1503,161 @@ class ScreenScanService : Service() {
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
         syncDisplayRotationSize()
+    }
+
+    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    private fun showFloatingCoin() {
+        if (!Settings.canDrawOverlays(this)) return
+        mainHandler.post {
+            try {
+                removeFloatingCoinImmediate()
+                val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+                windowManager = wm
+                val sizePx = dp(58)
+                val bg = GradientDrawable().apply {
+                    shape = GradientDrawable.OVAL
+                    setColor(Color.parseColor("#D97706"))
+                    setStroke(dp(2), Color.parseColor("#FEF3C7"))
+                }
+                coinBgDrawable = bg
+
+                val coin = TextView(this).apply {
+                    text = "${slot.uppercase()}\n0/13"
+                    setTextColor(Color.WHITE)
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    gravity = Gravity.CENTER
+                    background = bg
+                    elevation = 14f
+                }
+
+                val params = WindowManager.LayoutParams(
+                    sizePx,
+                    sizePx,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = dp(14)
+                    y = dp(120)
+                }
+
+                var startX = 0
+                var startY = 0
+                var touchX = 0f
+                var touchY = 0f
+                var moved = false
+                var downAt = 0L
+                var longPressHandled = false
+                val longPressRunnable = Runnable {
+                    if (!moved) {
+                        longPressHandled = true
+                        isPausedByUser = !isPausedByUser
+                        updateFloatingCoin(lastCardsCount)
+                    }
+                }
+
+                coin.setOnTouchListener { _, event ->
+                    when (event.action) {
+                        MotionEvent.ACTION_DOWN -> {
+                            startX = params.x
+                            startY = params.y
+                            touchX = event.rawX
+                            touchY = event.rawY
+                            moved = false
+                            longPressHandled = false
+                            downAt = SystemClock.uptimeMillis()
+                            mainHandler.postDelayed(longPressRunnable, 650L)
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            val dx = (event.rawX - touchX).toInt()
+                            val dy = (event.rawY - touchY).toInt()
+                            if (abs(dx) > 12 || abs(dy) > 12) {
+                                moved = true
+                                mainHandler.removeCallbacks(longPressRunnable)
+                                params.x = startX + dx
+                                params.y = startY + dy
+                                try {
+                                    wm.updateViewLayout(coin, params)
+                                } catch (_: Exception) {
+                                }
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            mainHandler.removeCallbacks(longPressRunnable)
+                            if (!moved && !longPressHandled && SystemClock.uptimeMillis() - downAt < 550L) {
+                                isPausedByUser = false
+                                prevThumb = null
+                                if (lastCardsCount < 13) {
+                                    coin.text = "${slot.uppercase()}\nSCAN"
+                                }
+                                captureAndSendFrame(force = true)
+                            }
+                            true
+                        }
+                        else -> false
+                    }
+                }
+
+                wm.addView(coin, params)
+                floatingCoinView = coin
+                floatingCoinParams = params
+                updateFloatingCoin(lastCardsCount)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun updateFloatingCoin(cardCount: Int) {
+        val coin = floatingCoinView ?: return
+        val bg = coinBgDrawable ?: return
+        val applyUi = {
+            when {
+                isPausedByUser -> {
+                    coin.text = "${slot.uppercase()}\nJEDA"
+                    bg.setColor(Color.parseColor("#475569"))
+                    bg.setStroke(dp(2), Color.parseColor("#CBD5E1"))
+                }
+                cardCount >= 13 -> {
+                    coin.text = "${slot.uppercase()}\n13/13"
+                    bg.setColor(Color.parseColor("#059669"))
+                    bg.setStroke(dp(2), Color.parseColor("#A7F3D0"))
+                }
+                cardCount > 0 -> {
+                    coin.text = "${slot.uppercase()}\n$cardCount/13"
+                    bg.setColor(Color.parseColor("#0284C7"))
+                    bg.setStroke(dp(2), Color.parseColor("#BAE6FD"))
+                }
+                else -> {
+                    coin.text = "${slot.uppercase()}\n0/13"
+                    bg.setColor(Color.parseColor("#D97706"))
+                    bg.setStroke(dp(2), Color.parseColor("#FEF3C7"))
+                }
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            applyUi()
+        } else {
+            mainHandler.post(applyUi)
+        }
+    }
+
+    private fun removeFloatingCoinImmediate() {
+        val coin = floatingCoinView
+        val wm = windowManager
+        floatingCoinView = null
+        floatingCoinParams = null
+        coinBgDrawable = null
+        if (coin != null && wm != null) {
+            try {
+                wm.removeView(coin)
+            } catch (_: Exception) {
+            }
+        }
     }
 
     private fun startForegroundWithNotif(contentText: String) {
@@ -1372,18 +1709,26 @@ class ScreenScanService : Service() {
         })
     }
 
+    private fun getRealDisplayMetrics(): DisplayMetrics {
+        val dm = DisplayMetrics()
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        return dm
+    }
+
     private fun computeScaledSize(): Pair<Int, Int> {
-        val metrics = resources.displayMetrics
+        val metrics = getRealDisplayMetrics()
         lastDisplayW = metrics.widthPixels
         lastDisplayH = metrics.heightPixels
-        val scale = minOf(1f, 1024f / maxOf(metrics.widthPixels, metrics.heightPixels).toFloat())
-        val w = (metrics.widthPixels * scale).toInt().coerceAtLeast(360)
-        val h = (metrics.heightPixels * scale).toInt().coerceAtLeast(360)
+        val scale = minOf(1f, 1600f / maxOf(metrics.widthPixels, metrics.heightPixels).toFloat())
+        val w = ((metrics.widthPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
+        val h = ((metrics.heightPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
         return w to h
     }
 
     private fun syncDisplayRotationSize() {
-        val metrics = resources.displayMetrics
+        val metrics = getRealDisplayMetrics()
         if (metrics.widthPixels == lastDisplayW && metrics.heightPixels == lastDisplayH) return
         val vd = virtualDisplay ?: return
         synchronized(captureLock) {
@@ -1398,10 +1743,12 @@ class ScreenScanService : Service() {
             oldReader?.close()
             prevThumb = null
             preferredRotationDeg = 0
+            rotationLocked = false
+            lastAltRotTryAt = 0L
         }
         mainHandler.postDelayed({
-            if (!isScanning.get()) captureAndSendFrame(force = false)
-        }, 600L)
+            if (!isScanning.get() && !isPausedByUser) captureAndSendFrame(force = false)
+        }, 400L)
     }
 
     private fun initMediaProjection(resultCode: Int, data: Intent) {
@@ -1432,7 +1779,7 @@ class ScreenScanService : Service() {
             "CapsaAutoCapture",
             capWidth,
             capHeight,
-            resources.displayMetrics.densityDpi,
+            getRealDisplayMetrics().densityDpi,
             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
             reader.surface,
             null,
@@ -1442,8 +1789,8 @@ class ScreenScanService : Service() {
         worker.execute { LocalCardReader.warmUp() }
         startPolling()
         mainHandler.postDelayed({
-            if (!isScanning.get()) captureAndSendFrame(force = false)
-        }, 800L)
+            if (!isScanning.get() && !isPausedByUser) captureAndSendFrame(force = false)
+        }, 550L)
     }
 
     private fun startPolling() {
@@ -1451,15 +1798,16 @@ class ScreenScanService : Service() {
             override fun run() {
                 if (imageReader == null) return
                 syncDisplayRotationSize()
-                val minGap = if (scanEngine == "local") 500L else 3800L
-                if (!isScanning.get() && System.currentTimeMillis() - lastScanAt >= minGap) {
+                val stepMs = if (scanEngine == "local") 320L else 500L
+                val minGap = if (scanEngine == "local") 220L else 3800L
+                if (!isPausedByUser && !isScanning.get() && System.currentTimeMillis() - lastScanAt >= minGap) {
                     checkFrameChange()
                 }
-                mainHandler.postDelayed(this, 450L)
+                mainHandler.postDelayed(this, stepMs)
             }
         }
         pollRunnable = r
-        mainHandler.postDelayed(r, 450L)
+        mainHandler.postDelayed(r, 320L)
     }
 
     private fun acquireLatestBitmap(): Bitmap? {
@@ -1505,7 +1853,11 @@ class ScreenScanService : Service() {
         val prev = prevThumb
         prevThumb = pixels
         if (!hasCards) {
-            lastCardsCount = 0
+            if (lastCardsCount != 0) {
+                lastCardsCount = 0
+                lastSentSignature = ""
+                updateFloatingCoin(0)
+            }
             return
         }
         if (prev == null) {
@@ -1525,10 +1877,8 @@ class ScreenScanService : Service() {
         }
         val avgDiff = diffSum.toDouble() / ((pixels.size - startIdx) * 3)
 
-        if (avgDiff > 3.5 || (lastCardsCount in 1..12 && System.currentTimeMillis() - lastScanAt >= 600L)) {
-            mainHandler.postDelayed({
-                if (!isScanning.get()) captureAndSendFrame(force = false)
-            }, 100L)
+        if (avgDiff > 3.2 || (lastCardsCount in 0..12 && System.currentTimeMillis() - lastScanAt >= 360L)) {
+            captureAndSendFrame(force = false)
         }
     }
 
@@ -1544,14 +1894,19 @@ class ScreenScanService : Service() {
             try {
                 val cards = if (scanEngine == "local") {
                     try {
+                        val now = System.currentTimeMillis()
+                        val allowAltRot = !rotationLocked && (force || now - lastAltRotTryAt >= 2000L)
+                        if (allowAltRot) lastAltRotTryAt = now
                         val (res, usedDeg) = LocalCardReader.recognizeCardsWithRotationHint(
                             bmp,
                             platform,
                             13,
-                            preferredRotationDeg
+                            preferredRotationDeg,
+                            allowFallbackRotations = allowAltRot
                         )
                         if (res.size >= 3) {
                             preferredRotationDeg = usedDeg
+                            rotationLocked = true
                         }
                         res
                     } finally {
@@ -1569,6 +1924,7 @@ class ScreenScanService : Service() {
                 }
 
                 lastCardsCount = cards.size
+                updateFloatingCoin(cards.size)
                 if (cards.isNotEmpty()) {
                     val sig = cards.joinToString(",")
                     if (force || sig != lastSentSignature) {
@@ -1581,7 +1937,7 @@ class ScreenScanService : Service() {
                     }
                 } else {
                     mainHandler.post {
-                        updateStatus("Menunggu kartu di layar ($slot · Tanpa Limit)")
+                        updateStatus("Menunggu kartu di layar ($slot · Koin Siap)")
                     }
                 }
             } catch (e: Exception) {
@@ -1684,6 +2040,7 @@ class ScreenScanService : Service() {
             throw RuntimeException("Kirim kamar ditolak! Tekan '1. LOGIN SERVER' di APK.")
         }
         if (code !in 200..299) {
+            conn.disconnect()
             throw RuntimeException("Gagal kirim ke kamar (HTTP $code).")
         }
     }
@@ -1691,6 +2048,7 @@ class ScreenScanService : Service() {
     private fun cleanup() {
         pollRunnable?.let { mainHandler.removeCallbacks(it) }
         pollRunnable = null
+        mainHandler.post { removeFloatingCoinImmediate() }
         synchronized(captureLock) {
             virtualDisplay?.release()
             virtualDisplay = null
