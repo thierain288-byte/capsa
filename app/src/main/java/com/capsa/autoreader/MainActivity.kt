@@ -84,6 +84,7 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -1134,7 +1135,8 @@ object LocalCardReader {
         raw: String,
         isWideTen: Boolean,
         pixelGuess: String? = null,
-        pixelScore: Float = 0f
+        pixelScore: Float = 0f,
+        altScore: Float = 0f
     ): String? {
         val rawTrim = raw.trim()
         val clean = rawTrim.uppercase().replace(".", "").replace(",", "").replace(" ", "")
@@ -1144,16 +1146,17 @@ object LocalCardReader {
                 else -> normalizeRankToken(clean) ?: "10"
             }
         }
-        val highConfPixel = pixelGuess != null && pixelScore >= 0.82f
+        val strongPixel = pixelGuess != null && (pixelScore >= 0.76f || (pixelScore >= 0.67f && (pixelScore - altScore) >= 0.05f))
         if (rawTrim == "b") return if (pixelGuess == "8" || pixelGuess == "6") pixelGuess else "6"
-        if (rawTrim == "g" || rawTrim == "q") return if (highConfPixel && pixelGuess == "Q") "Q" else "9"
+        if (rawTrim == "g" || rawTrim == "q") return if (pixelGuess == "Q" && pixelScore >= 0.64f) "Q" else "9"
         if (rawTrim == "j") return "J"
         normalizeRankToken(clean)?.let { tok ->
-            if (highConfPixel && pixelGuess != null && pixelGuess != tok) {
+            if (strongPixel && pixelGuess != null && pixelGuess != tok) {
+                val twinAQ = tok in setOf("A", "Q") && pixelGuess in setOf("A", "Q")
                 val twin689Q = tok in setOf("6", "8", "9", "Q") && pixelGuess in setOf("6", "8", "9", "Q")
                 val twin358 = tok in setOf("3", "5", "8") && pixelGuess in setOf("3", "5", "8")
                 val twin7J = tok in setOf("7", "J") && pixelGuess in setOf("7", "J")
-                if (twin689Q || twin358 || twin7J) return pixelGuess
+                if (twinAQ || twin689Q || twin358 || twin7J) return pixelGuess
             }
             return tok
         }
@@ -1162,6 +1165,7 @@ object LocalCardReader {
             "S" -> if (pixelGuess == "5" || pixelGuess == "3" || pixelGuess == "8") pixelGuess else "5"
             "B" -> if (pixelGuess == "6" || pixelGuess == "9" || pixelGuess == "8" || pixelGuess == "Q") pixelGuess else "8"
             "G" -> if (pixelGuess == "9" || pixelGuess == "6" || pixelGuess == "Q" || pixelGuess == "8") pixelGuess else "6"
+            "O", "0" -> if (pixelGuess == "Q" || pixelGuess == "8" || pixelGuess == "6" || pixelGuess == "9") pixelGuess else "Q"
             "D", "C" -> if (pixelGuess == "Q") "Q" else pixelGuess
             "E" -> if (pixelGuess == "3" || pixelGuess == "5") pixelGuess else "3"
             "H", "R" -> if (pixelGuess == "K" || pixelGuess == "A") pixelGuess else pixelGuess
@@ -1174,8 +1178,10 @@ object LocalCardReader {
         arrayOf(
             "2" to intArrayOf(120, 254, 391, 771, 771, 6, 28, 56, 112, 192, 384, 387, 1023, 1023),
             "3" to intArrayOf(1023, 1023, 1023, 782, 28, 126, 255, 3, 1, 1, 1, 967, 511, 254),
+            "3" to intArrayOf(504, 1020, 774, 6, 30, 124, 126, 31, 3, 3, 387, 967, 510, 252),
             "4" to intArrayOf(12, 30, 30, 62, 126, 238, 238, 462, 1023, 1023, 1023, 30, 30, 30),
             "5" to intArrayOf(1022, 1022, 1020, 768, 1020, 1022, 911, 3, 1, 1, 3, 775, 991, 510),
+            "5" to intArrayOf(510, 510, 384, 384, 1016, 1020, 414, 7, 3, 3, 387, 967, 510, 252),
             "6" to intArrayOf(120, 254, 510, 384, 1016, 1020, 1022, 903, 899, 387, 391, 510, 252, 120),
             "6" to intArrayOf(48, 252, 510, 898, 768, 1022, 967, 899, 769, 769, 769, 967, 510, 252),
             "7" to intArrayOf(511, 1023, 1023, 903, 270, 14, 28, 28, 24, 56, 48, 48, 112, 96),
@@ -1183,8 +1189,13 @@ object LocalCardReader {
             "9" to intArrayOf(120, 252, 462, 899, 771, 771, 771, 903, 511, 255, 3, 391, 510, 252),
             "J" to intArrayOf(31, 63, 14, 14, 14, 14, 14, 14, 14, 782, 910, 908, 508, 248),
             "Q" to intArrayOf(124, 254, 510, 390, 390, 390, 390, 966, 998, 1022, 446, 479, 255, 127),
+            "Q" to intArrayOf(248, 396, 388, 390, 262, 262, 390, 390, 966, 1014, 414, 414, 255, 121),
+            "Q" to intArrayOf(252, 486, 451, 387, 387, 387, 387, 387, 995, 1011, 511, 159, 15, 15),
             "K" to intArrayOf(1007, 1007, 390, 398, 408, 440, 504, 504, 504, 460, 398, 390, 975, 975),
-            "A" to intArrayOf(56, 56, 56, 124, 108, 108, 108, 102, 198, 254, 254, 195, 999, 999)
+            "K" to intArrayOf(830, 828, 796, 824, 888, 1008, 1008, 992, 956, 828, 814, 798, 775, 775),
+            "A" to intArrayOf(56, 56, 56, 124, 108, 108, 108, 102, 198, 254, 254, 195, 999, 999),
+            "A" to intArrayOf(120, 120, 124, 252, 254, 478, 462, 454, 390, 391, 1023, 1023, 1023, 771),
+            "A" to intArrayOf(112, 112, 120, 248, 248, 476, 460, 452, 390, 390, 1022, 1022, 1023, 775)
         )
     }
 
@@ -1344,14 +1355,19 @@ object LocalCardReader {
             }
         }
 
-        if (topRank != null && topScore >= 0.61f) {
+        if (topRank != null && topScore >= 0.56f) {
             val resolved = when (topRank) {
                 "3", "5" -> if (ul >= 0.48f && ur <= 0.25f) "5" else if (ur >= 0.45f && ul <= 0.30f) "3" else topRank
-                "6", "8" -> if (ul >= 0.46f && ur >= 0.46f && top < 0.65f) "8" else if (ur <= 0.40f && ul >= 0.50f) "6" else topRank
+                "6", "8", "9" -> when {
+                    ur <= 0.38f && ul >= 0.48f && lr >= 0.45f -> "6"
+                    ll <= 0.34f && lr >= 0.48f && ur >= 0.45f -> "9"
+                    ul >= 0.46f && ur >= 0.46f && ll >= 0.44f && lr >= 0.44f -> "8"
+                    else -> topRank
+                }
                 "7", "J" -> if (ul <= 0.16f && l2 >= 0.35f) "J" else if (top >= 0.48f && bot <= 0.30f) "7" else topRank
                 else -> topRank
             }
-            if (topScore >= 0.70f || (topScore - secondScore) >= 0.03f) {
+            if (topScore >= 0.66f || (topScore - secondScore) >= 0.03f) {
                 return PixelRankMatch(resolved, topScore, secondRank, secondScore)
             }
         }
@@ -1703,7 +1719,7 @@ object LocalCardReader {
             val scaledGlyph = Bitmap.createScaledBitmap(rawGlyph, tw, th, true)
             rawGlyph.recycle()
 
-            val isWideTen = gw >= (gh * 0.98f)
+            val isWideTen = gw >= (gh * 0.98f) && gh >= max(10, (stripH * 0.16f).toInt()) && gw >= max(14, (stripH * 0.23f).toInt())
             val pixelMatch = if (isWideTen) {
                 PixelRankMatch("10", 1f, null, 0f)
             } else {
@@ -1772,7 +1788,7 @@ object LocalCardReader {
                 val meta = slots[i] ?: continue
                 if (slotPieces[i].isEmpty()) continue
                 val joined = slotPieces[i].sortedBy { it.first }.joinToString("") { it.second }
-                slotRank[i] = normalizeStripSlotRank(joined, meta.isWideTen, meta.pixelGuess, meta.pixelScore)
+                slotRank[i] = normalizeStripSlotRank(joined, meta.isWideTen, meta.pixelGuess, meta.pixelScore, meta.altScore)
             }
         }
 
@@ -1825,7 +1841,7 @@ object LocalCardReader {
                     val meta = slots[slotIdx] ?: continue
                     if (perK[k].isNotEmpty()) {
                         val joined = perK[k].sortedBy { it.first }.joinToString("") { it.second }
-                        slotRank[slotIdx] = normalizeStripSlotRank(joined, meta.isWideTen, meta.pixelGuess, meta.pixelScore)
+                        slotRank[slotIdx] = normalizeStripSlotRank(joined, meta.isWideTen, meta.pixelGuess, meta.pixelScore, meta.altScore)
                     }
                 }
             }
@@ -2320,6 +2336,12 @@ class ScreenScanService : Service() {
     private var lastAltRotTryAt = 0L
     private var lastSentSignature = ""
     @Volatile private var roundLocked = false
+    private val roundGeneration = AtomicInteger(0)
+    @Volatile private var lastSyncedFullCards: List<String> = emptyList()
+    @Volatile private var pendingRetryCards: List<String>? = null
+    @Volatile private var pendingRetryKeepFull: Boolean = true
+    @Volatile private var pendingRetryGen: Int = 0
+    private var lastRetryAt = 0L
     private var noCardsStreak = 0
     private var emptyScanStreak = 0
     @Volatile private var lastKnownScanSeq = -1
@@ -2352,6 +2374,7 @@ class ScreenScanService : Service() {
                 roundLocked = false
                 rotationLocked = false
                 prevThumb = null
+                pendingRetryCards = null
                 updateFloatingCoin(lastCardsCount)
                 if (!isScanning.get()) {
                     captureAndSendFrame(force = true, manualTap = true)
@@ -2489,6 +2512,7 @@ class ScreenScanService : Service() {
                                 rotationLocked = false
                                 emptyScanStreak = 0
                                 prevThumb = null
+                                pendingRetryCards = null
                                 if (lastCardsCount < 13) {
                                     coin.text = "${slot.uppercase()}\nSCAN"
                                 }
@@ -2509,7 +2533,7 @@ class ScreenScanService : Service() {
         }
     }
 
-    private fun updateFloatingCoin(cardCount: Int) {
+    private fun updateFloatingCoin(cardCount: Int, pendingSync: Boolean = false) {
         val coin = floatingCoinView ?: return
         val bg = coinBgDrawable ?: return
         val applyUi = {
@@ -2518,6 +2542,11 @@ class ScreenScanService : Service() {
                     coin.text = "${slot.uppercase()}\nJEDA"
                     bg.setColor(Color.parseColor("#475569"))
                     bg.setStroke(dp(2), Color.parseColor("#CBD5E1"))
+                }
+                pendingSync && cardCount >= 13 -> {
+                    coin.text = "${slot.uppercase()}\n13..."
+                    bg.setColor(Color.parseColor("#D97706"))
+                    bg.setStroke(dp(2), Color.parseColor("#FDE68A"))
                 }
                 cardCount >= 13 -> {
                     coin.text = "${slot.uppercase()}\n13/13"
@@ -2715,12 +2744,15 @@ class ScreenScanService : Service() {
                             lastKnownResetSeq = rSeq
                         } else if (rSeq != lastKnownResetSeq) {
                             lastKnownResetSeq = rSeq
+                            roundGeneration.incrementAndGet()
                             roundLocked = false
                             rotationLocked = false
                             emptyScanStreak = 0
                             noCardsStreak = 0
                             lastSentSignature = ""
                             lastCardsCount = 0
+                            lastSyncedFullCards = emptyList()
+                            pendingRetryCards = null
                             prevThumb = null
                             updateFloatingCoin(0)
                             mainHandler.post {
@@ -2750,11 +2782,52 @@ class ScreenScanService : Service() {
         }
     }
 
+    private fun flushPendingRetry() {
+        val retryCards = pendingRetryCards ?: return
+        val retryGen = pendingRetryGen
+        if (retryGen != roundGeneration.get()) {
+            pendingRetryCards = null
+            return
+        }
+        if (!isScanning.compareAndSet(false, true)) return
+        lastRetryAt = System.currentTimeMillis()
+        val keepFullFlag = pendingRetryKeepFull
+        worker.execute {
+            try {
+                if (retryGen != roundGeneration.get()) return@execute
+                pushCardsToRoom(retryCards, keepFull = keepFullFlag)
+                if (retryGen == roundGeneration.get()) {
+                    pendingRetryCards = null
+                    lastSentSignature = retryCards.joinToString(",")
+                    lastCardsCount = retryCards.size
+                    if (retryCards.size >= 13) {
+                        roundLocked = true
+                        lastSyncedFullCards = retryCards
+                    }
+                    updateFloatingCoin(retryCards.size, pendingSync = false)
+                    mainHandler.post {
+                        val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
+                        updateStatus("Terkirim ${retryCards.size}/13 ke Induk ($roomCode · $tag): ${retryCards.joinToString(" ")}")
+                    }
+                }
+            } catch (_: Exception) {
+                if (retryGen == roundGeneration.get()) {
+                    updateFloatingCoin(retryCards.size, pendingSync = true)
+                }
+            } finally {
+                isScanning.set(false)
+            }
+        }
+    }
+
     private fun startPolling() {
         val r = object : Runnable {
             override fun run() {
                 if (imageReader == null) return
                 syncDisplayRotationSize()
+                if (pendingRetryCards != null && !isScanning.get() && System.currentTimeMillis() - lastRetryAt >= 600L) {
+                    flushPendingRetry()
+                }
                 if (triggerMode == "auto") {
                     val stepMs = if (scanEngine == "local") 220L else 500L
                     val minGap = if (scanEngine == "local") 160L else 3800L
@@ -2860,21 +2933,25 @@ class ScreenScanService : Service() {
             if (!roundLocked && noCardsStreak >= 3 && lastCardsCount != 0) {
                 lastCardsCount = 0
                 lastSentSignature = ""
+                pendingRetryCards = null
                 updateFloatingCoin(0)
             } else if (roundLocked && noCardsStreak >= 10) {
                 // Automatic round-end unlock if user started new round without pressing Reset Meja
+                roundGeneration.incrementAndGet()
                 roundLocked = false
                 rotationLocked = false
                 emptyScanStreak = 0
                 lastCardsCount = 0
                 lastSentSignature = ""
+                lastSyncedFullCards = emptyList()
+                pendingRetryCards = null
                 updateFloatingCoin(0)
             }
             return
         }
         noCardsStreak = 0
 
-        if (roundLocked) {
+        if (roundLocked && pendingRetryCards == null) {
             bmp.recycle()
             return
         }
@@ -2913,6 +2990,7 @@ class ScreenScanService : Service() {
             bmp.recycle()
             return
         }
+        val scanGen = roundGeneration.get()
         lastScanAt = System.currentTimeMillis()
 
         worker.execute {
@@ -2955,25 +3033,68 @@ class ScreenScanService : Service() {
                     callScanCardsApi(base64)
                 }
 
+                if (scanGen != roundGeneration.get()) {
+                    return@execute
+                }
+
+                // If player already started arranging or confirmed hand while Induk pressed DISPLAY,
+                // re-push the last verified 13-card snapshot so Induk never stays short.
                 if (roundLocked && !manualTap && cards.size < 13) {
-                    updateFloatingCoin(lastCardsCount)
+                    val cachedFull = lastSyncedFullCards
+                    if (force && cachedFull.size == 13) {
+                        try {
+                            pushCardsToRoom(cachedFull, keepFull = true)
+                            pendingRetryCards = null
+                            updateFloatingCoin(13, pendingSync = false)
+                        } catch (_: Exception) {
+                            pendingRetryCards = cachedFull
+                            pendingRetryKeepFull = true
+                            pendingRetryGen = scanGen
+                            lastRetryAt = System.currentTimeMillis()
+                            updateFloatingCoin(13, pendingSync = true)
+                        }
+                    } else {
+                        updateFloatingCoin(lastCardsCount)
+                    }
                     return@execute
                 }
 
                 if (cards.isNotEmpty()) {
                     lastCardsCount = cards.size
-                    if (cards.size >= 13) {
-                        roundLocked = true
-                    }
-                    updateFloatingCoin(cards.size)
                     val sig = cards.joinToString(",")
-                    if (force || manualTap || sig != lastSentSignature) {
-                        lastSentSignature = sig
-                        pushCardsToRoom(cards, keepFull = !manualTap)
-                    }
-                    mainHandler.post {
-                        val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
-                        updateStatus("Terkirim ${cards.size}/13 ke Induk ($roomCode · $tag): ${cards.joinToString(" ")}")
+                    val shouldPush = force || manualTap || sig != lastSentSignature || (cards.size >= 13 && lastSyncedFullCards.size < 13)
+                    if (shouldPush) {
+                        try {
+                            pushCardsToRoom(cards, keepFull = !manualTap)
+                            if (scanGen != roundGeneration.get()) return@execute
+                            pendingRetryCards = null
+                            lastSentSignature = sig
+                            if (cards.size >= 13) {
+                                roundLocked = true
+                                lastSyncedFullCards = cards
+                            }
+                            updateFloatingCoin(cards.size, pendingSync = false)
+                            mainHandler.post {
+                                val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
+                                updateStatus("Terkirim ${cards.size}/13 ke Induk ($roomCode · $tag): ${cards.joinToString(" ")}")
+                            }
+                        } catch (pushErr: Exception) {
+                            if (scanGen == roundGeneration.get()) {
+                                pendingRetryCards = cards
+                                pendingRetryKeepFull = !manualTap
+                                pendingRetryGen = scanGen
+                                lastRetryAt = System.currentTimeMillis()
+                                updateFloatingCoin(cards.size, pendingSync = true)
+                                mainHandler.post {
+                                    updateStatus("Ulang kirim ${cards.size}/13: ${pushErr.message ?: "Koneksi sibuk"}")
+                                }
+                            }
+                        }
+                    } else {
+                        if (cards.size >= 13 && lastSyncedFullCards.size == 13) {
+                            roundLocked = true
+                        }
+                        updateFloatingCoin(cards.size, pendingSync = false)
                     }
                 } else {
                     if (!roundLocked) {
@@ -3063,8 +3184,8 @@ class ScreenScanService : Service() {
                 setRequestProperty("Cookie", cookie)
             }
             instanceFollowRedirects = false
-            connectTimeout = 10000
-            readTimeout = 10000
+            connectTimeout = 5000
+            readTimeout = 6000
             doOutput = true
         }
 
@@ -3094,6 +3215,9 @@ class ScreenScanService : Service() {
 
     private fun cleanup() {
         triggerPollingActive = false
+        roundGeneration.incrementAndGet()
+        pendingRetryCards = null
+        lastSyncedFullCards = emptyList()
         pollRunnable?.let { mainHandler.removeCallbacks(it) }
         pollRunnable = null
         mainHandler.post { removeFloatingCoinImmediate() }
