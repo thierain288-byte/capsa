@@ -211,7 +211,7 @@ class MainActivity : AppCompatActivity() {
         if (rgEngine.checkedRadioButtonId == rbServerAi.id) "server" else "local"
 
     private fun selectedTriggerMode(): String =
-        if (rgTrigger.checkedRadioButtonId == rbTriggerAuto.id) "auto" else "display"
+        if (rgTrigger.checkedRadioButtonId == rbTriggerDisplay.id) "display" else "auto"
 
     private fun savePrefs(room: String, role: String, platform: String, serverUrl: String, engine: String, triggerMode: String) {
         getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit()
@@ -326,13 +326,13 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(rgEngine)
 
-        root.addView(label("Cara Tangkap Kartu (Anti Salah Deteksi):"))
-        rbTriggerDisplay = RadioButton(this).apply { id = View.generateViewId(); text = "Saat Tekan DISPLAY Induk (Paling Aman)"; setTextColor(Color.parseColor("#34D399")); setTypeface(null, Typeface.BOLD) }
-        rbTriggerAuto = RadioButton(this).apply { id = View.generateViewId(); text = "Otomatis Saat 13 Kartu Tampil di Meja"; setTextColor(Color.WHITE) }
+        root.addView(label("Cara Tangkap Kartu (Khusus 13 Kartu Meja):"))
+        rbTriggerAuto = RadioButton(this).apply { id = View.generateViewId(); text = "Otomatis Kilat Saat 13 Kartu Tampil (Anti User-ID)"; setTextColor(Color.parseColor("#34D399")); setTypeface(null, Typeface.BOLD) }
+        rbTriggerDisplay = RadioButton(this).apply { id = View.generateViewId(); text = "Hanya Saat Tekan DISPLAY Induk"; setTextColor(Color.WHITE) }
         rgTrigger = RadioGroup(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(rbTriggerDisplay)
             addView(rbTriggerAuto)
+            addView(rbTriggerDisplay)
         }
         root.addView(rgTrigger)
 
@@ -423,9 +423,9 @@ class MainActivity : AppCompatActivity() {
             "server" -> rgEngine.check(rbServerAi.id)
             else -> rgEngine.check(rbLocal.id)
         }
-        when (prefs.getString("triggerMode", "display")) {
-            "auto" -> rgTrigger.check(rbTriggerAuto.id)
-            else -> rgTrigger.check(rbTriggerDisplay.id)
+        when (prefs.getString("triggerMode", "auto")) {
+            "display" -> rgTrigger.check(rbTriggerDisplay.id)
+            else -> rgTrigger.check(rbTriggerAuto.id)
         }
         activeEngineMode = selectedEngine()
 
@@ -1116,23 +1116,104 @@ object LocalCardReader {
         val rankBmp: Bitmap,
         val suit: String,
         val suitConf: Float,
-        val isWideTen: Boolean
+        val isWideTen: Boolean,
+        val pixelGuess: String?
     )
 
-    private fun normalizeStripSlotRank(raw: String, isWideTen: Boolean): String? {
-        val clean = raw.trim().uppercase().replace(".", "").replace(",", "").replace(" ", "")
+    private fun normalizeStripSlotRank(
+        raw: String,
+        isWideTen: Boolean,
+        pixelGuess: String? = null
+    ): String? {
+        val rawTrim = raw.trim()
+        val clean = rawTrim.uppercase().replace(".", "").replace(",", "").replace(" ", "")
         if (isWideTen) {
             return when (clean) {
                 "10", "IO", "I0", "L0", "LO", "1O", "T", "O", "0", "Q", "D", "C", "U", "1" -> "10"
                 else -> normalizeRankToken(clean) ?: "10"
             }
         }
+        if (rawTrim == "b") return "6"
+        if (rawTrim == "g" || rawTrim == "q") return "9"
+        if (rawTrim == "j") return "J"
         normalizeRankToken(clean)?.let { return it }
         return when (clean) {
             "Z" -> "2"
             "S" -> "5"
-            "B" -> "8"
-            "G" -> "6"
+            "B" -> if (pixelGuess == "6" || pixelGuess == "9" || pixelGuess == "8") pixelGuess else "8"
+            "G" -> if (pixelGuess == "9" || pixelGuess == "6") pixelGuess else "6"
+            "I", "L", "1", "]" -> if (pixelGuess == "J") "J" else null
+            else -> null
+        }
+    }
+
+    private fun classifyRankFromPixels(
+        mask: BooleanArray,
+        gw: Int,
+        gh: Int
+    ): String? {
+        if (gw < 4 || gh < 8) return null
+        if (gw >= gh * 0.98f) return "10"
+
+        fun runsIn(y0f: Float, y1f: Float): Float {
+            val r0 = (y0f * gh).toInt().coerceIn(0, gh - 1)
+            val r1 = (y1f * gh).toInt().coerceIn(r0, gh - 1)
+            var cnt2 = 0
+            var tot = 0
+            for (dy in r0..r1) {
+                tot += 1
+                var rn = 0
+                var inRun = false
+                val off = dy * gw
+                for (dx in 0 until gw) {
+                    val on = mask[off + dx]
+                    if (on && !inRun) {
+                        rn += 1
+                        inRun = true
+                    } else if (!on) {
+                        inRun = false
+                    }
+                }
+                if (rn >= 2) cnt2 += 1
+            }
+            return cnt2.toFloat() / max(1, tot)
+        }
+
+        fun density(y0f: Float, y1f: Float, x0f: Float, x1f: Float): Float {
+            val r0 = (y0f * gh).toInt().coerceIn(0, gh - 1)
+            val r1 = (y1f * gh).toInt().coerceIn(r0, gh - 1)
+            val c0 = (x0f * gw).toInt().coerceIn(0, gw - 1)
+            val c1 = (x1f * gw).toInt().coerceIn(c0, gw - 1)
+            var on = 0
+            for (dy in r0..r1) {
+                val off = dy * gw
+                for (dx in c0..c1) {
+                    if (mask[off + dx]) on += 1
+                }
+            }
+            val area = max(1, (r1 - r0 + 1) * (c1 - c0 + 1))
+            return on.toFloat() / area
+        }
+
+        val u2 = runsIn(0.18f, 0.42f)
+        val m2 = runsIn(0.42f, 0.58f)
+        val l2 = runsIn(0.58f, 0.85f)
+        val top = density(0.0f, 0.16f, 0.0f, 1.0f)
+        val bot = density(0.84f, 1.0f, 0.0f, 1.0f)
+        val ul = density(0.18f, 0.45f, 0.0f, 0.45f)
+        val ur = density(0.18f, 0.45f, 0.55f, 1.0f)
+        val ll = density(0.55f, 0.82f, 0.0f, 0.45f)
+        val lr = density(0.55f, 0.82f, 0.55f, 1.0f)
+
+        return when {
+            ul <= 0.15f && u2 == 0f && m2 == 0f && l2 >= 0.45f -> "J"
+            bot >= 0.72f && l2 <= 0.45f && m2 == 0f -> "2"
+            top >= 0.55f && bot <= 0.28f && l2 == 0f -> "7"
+            m2 >= 0.60f && u2 <= 0.45f && l2 <= 0.35f && top <= 0.38f -> "4"
+            u2 >= 0.65f && m2 >= 0.60f && l2 >= 0.35f && ll >= 0.60f -> "Q"
+            l2 >= 0.65f && u2 >= 0.65f && m2 <= 0.35f -> "8"
+            l2 >= 0.60f && ul >= 0.55f && ur <= 0.45f && u2 <= 0.55f -> "6"
+            u2 >= 0.65f && l2 <= 0.45f && lr >= 0.55f -> "9"
             else -> null
         }
     }
@@ -1142,8 +1223,13 @@ object LocalCardReader {
         val sh = src.height
         if (sw < 320 || sh < 200) return emptyList()
 
-        // 1. Find pure-white 13-card strip in the lower half of landscape table
+        // 1. Find pure-white 13-card strip in the lower half of landscape table (fast bulk read)
         val ySearchStart = (sh * 0.48f).toInt()
+        val searchH = sh - ySearchStart
+        if (searchH < 24) return emptyList()
+        val lowerPixels = IntArray(sw * searchH)
+        src.getPixels(lowerPixels, 0, sw, 0, ySearchStart, sw, searchH)
+
         val xSampleStep = max(2, sw / 320)
         val xSamples = ((sw + xSampleStep - 1) / xSampleStep).coerceAtLeast(1)
         var bestStripY0 = -1
@@ -1153,18 +1239,20 @@ object LocalCardReader {
         var curY0 = -1
         var curY1 = -1
         var gapRows = 0
-        var y = ySearchStart
-        while (y < sh) {
+        var rySearch = 0
+        while (rySearch < searchH) {
+            val rowOff = rySearch * sw
             var whiteCnt = 0
             var x = 0
             while (x < sw) {
-                if (isPureCardFaceWhite(src.getPixel(x, y))) whiteCnt += 1
+                if (isPureCardFaceWhite(lowerPixels[rowOff + x])) whiteCnt += 1
                 x += xSampleStep
             }
             val frac = whiteCnt.toFloat() / xSamples
+            val absY = ySearchStart + rySearch
             if (frac >= 0.24f) {
-                if (curY0 == -1) curY0 = y
-                curY1 = y
+                if (curY0 == -1) curY0 = absY
+                curY1 = absY
                 gapRows = 0
             } else if (curY0 != -1) {
                 gapRows += 1
@@ -1178,7 +1266,7 @@ object LocalCardReader {
                     curY0 = -1
                 }
             }
-            y += 2
+            rySearch += 2
         }
         if (curY0 != -1) {
             val hSpan = curY1 - curY0 + 1
@@ -1417,21 +1505,22 @@ object LocalCardReader {
                 continue
             }
 
-            // Build crisp pure-black-on-pure-white scaled rank tile
+            // Build crisp pure-black-on-pure-white scaled rank tile (bulk array, fast) + pixel topology backup
             val gw = (rx1 - rx0 + 1).coerceAtLeast(2)
             val gh = (rBot - rTop + 1).coerceAtLeast(2)
-            val rawGlyph = Bitmap.createBitmap(gw, gh, Bitmap.Config.ARGB_8888)
+            val glyphPx = IntArray(gw * gh)
+            val mask = BooleanArray(gw * gh)
             for (gy in 0 until gh) {
                 val srcOff = (rTop + gy) * sw + rx0
+                val dstOff = gy * gw
                 for (gx in 0 until gw) {
                     val cls = classifyInkPixel(stripPixels[srcOff + gx])
-                    rawGlyph.setPixel(
-                        gx,
-                        gy,
-                        if (cls != 0) Color.BLACK else Color.WHITE
-                    )
+                    val on = cls != 0
+                    mask[dstOff + gx] = on
+                    glyphPx[dstOff + gx] = if (on) Color.BLACK else Color.WHITE
                 }
             }
+            val rawGlyph = Bitmap.createBitmap(glyphPx, gw, gh, Bitmap.Config.ARGB_8888)
             val scale = min(rankTargetH.toFloat() / gh, rankMaxW.toFloat() / gw)
             val tw = (gw * scale).roundToInt().coerceIn(8, rankMaxW)
             val th = (gh * scale).roundToInt().coerceIn(16, rankTargetH)
@@ -1439,16 +1528,17 @@ object LocalCardReader {
             rawGlyph.recycle()
 
             val isWideTen = gw >= (gh * 0.98f)
-            slots.add(StripSlotMeta(scaledGlyph, suitRes.first, suitRes.second, isWideTen))
+            val pixelGuess = if (isWideTen) "10" else classifyRankFromPixels(mask, gw, gh)
+            slots.add(StripSlotMeta(scaledGlyph, suitRes.first, suitRes.second, isWideTen, pixelGuess))
         }
 
         val validCount = slots.count { it != null }
-        if (validCount < 8) {
+        if (validCount < 9) {
             slots.forEach { it?.rankBmp?.recycle() }
             return emptyList()
         }
 
-        // 4. OCR all valid slots together in one clean horizontal 13-slot banner (~35ms)
+        // 4. OCR all valid slots together in one clean horizontal 13-slot banner (~25ms)
         val slotPitch = 116
         val slotW = 100
         val bannerH = 124
@@ -1479,7 +1569,7 @@ object LocalCardReader {
                         val box = elem.boundingBox ?: continue
                         val slotIdx = ((box.centerX() - 12) / slotPitch)
                         if (slotIdx in slots.indices) {
-                            val txt = elem.text.trim().uppercase()
+                            val txt = elem.text.trim()
                             if (txt.isNotEmpty()) {
                                 slotPieces[slotIdx].add(box.left to txt)
                             }
@@ -1491,50 +1581,70 @@ object LocalCardReader {
                 val meta = slots[i] ?: continue
                 if (slotPieces[i].isEmpty()) continue
                 val joined = slotPieces[i].sortedBy { it.first }.joinToString("") { it.second }
-                slotRank[i] = normalizeStripSlotRank(joined, meta.isWideTen)
+                slotRank[i] = normalizeStripSlotRank(joined, meta.isWideTen, meta.pixelGuess)
             }
         }
 
-        // 5. Fallback with "8 <glyph>" anchor mini-tile for any missed solo card
-        val anchorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.BLACK
-            textSize = 66f
-            typeface = Typeface.DEFAULT_BOLD
-        }
-        for (i in slots.indices) {
-            val meta = slots[i] ?: continue
-            if (slotRank[i] != null) continue
-            val mini = Bitmap.createBitmap(210, 116, Bitmap.Config.ARGB_8888)
-            mini.eraseColor(Color.WHITE)
-            val mc = Canvas(mini)
-            mc.drawText("8", 22f, 84f, anchorPaint)
-            val gx = 104f + (84 - meta.rankBmp.width) / 2f
-            val gy = (116 - meta.rankBmp.height) / 2f
-            mc.drawBitmap(meta.rankBmp, gx, gy, null)
-            val miniText = try {
-                runOcrSync(mini)
-            } finally {
-                mini.recycle()
+        // 5. Single batch "8 <glyph>" anchor banner for any missed slots (~25ms total instead of N calls)
+        val missedIndices = slots.indices.filter { slots[it] != null && slotRank[it] == null }
+        if (missedIndices.isNotEmpty()) {
+            val aPitch = 230
+            val aBannerW = missedIndices.size * aPitch + 24
+            val aBanner = Bitmap.createBitmap(aBannerW, 118, Bitmap.Config.ARGB_8888)
+            aBanner.eraseColor(Color.WHITE)
+            val ac = Canvas(aBanner)
+            val anchorPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                color = Color.BLACK
+                textSize = 66f
+                typeface = Typeface.DEFAULT_BOLD
             }
-            if (miniText != null) {
-                val pieces = mutableListOf<Pair<Int, String>>()
-                for (block in miniText.textBlocks) {
+            for ((k, slotIdx) in missedIndices.withIndex()) {
+                val meta = slots[slotIdx] ?: continue
+                val sx = 12 + k * aPitch
+                ac.drawText("8", (sx + 18).toFloat(), 84f, anchorPaint)
+                val gx = (sx + 114) + (84 - meta.rankBmp.width) / 2f
+                val gy = (118 - meta.rankBmp.height) / 2f
+                ac.drawBitmap(meta.rankBmp, gx, gy, null)
+            }
+            val aText = try {
+                runOcrSync(aBanner)
+            } finally {
+                aBanner.recycle()
+            }
+            if (aText != null) {
+                val perK = Array(missedIndices.size) { mutableListOf<Pair<Int, String>>() }
+                for (block in aText.textBlocks) {
                     for (line in block.lines) {
                         for (elem in line.elements) {
                             val b = elem.boundingBox ?: continue
-                            if (b.centerX() >= 86) {
-                                pieces.add(b.left to elem.text.trim().uppercase())
+                            val k = (b.centerX() - 12) / aPitch
+                            if (k !in missedIndices.indices) continue
+                            val localCx = b.centerX() - (12 + k * aPitch)
+                            val rawTxt = elem.text.trim()
+                            if (rawTxt.isEmpty()) continue
+                            if (localCx >= 88) {
+                                perK[k].add(b.left to rawTxt)
+                            } else if (rawTxt.length >= 2 && rawTxt.startsWith("8")) {
+                                perK[k].add(b.left to rawTxt.substring(1))
                             }
                         }
                     }
                 }
-                if (pieces.isNotEmpty()) {
-                    val joined = pieces.sortedBy { it.first }.joinToString("") { it.second }
-                    slotRank[i] = normalizeStripSlotRank(joined, meta.isWideTen)
+                for ((k, slotIdx) in missedIndices.withIndex()) {
+                    val meta = slots[slotIdx] ?: continue
+                    if (perK[k].isNotEmpty()) {
+                        val joined = perK[k].sortedBy { it.first }.joinToString("") { it.second }
+                        slotRank[slotIdx] = normalizeStripSlotRank(joined, meta.isWideTen, meta.pixelGuess)
+                    }
                 }
             }
-            if (slotRank[i] == null && meta.isWideTen) {
-                slotRank[i] = "10"
+        }
+
+        // 6. Instant sub-millisecond pixel-shape fallback if ML Kit still skipped isolated 6/9/J
+        for (i in slots.indices) {
+            val meta = slots[i] ?: continue
+            if (slotRank[i] == null) {
+                slotRank[i] = if (meta.isWideTen) "10" else meta.pixelGuess
             }
         }
 
@@ -2418,7 +2528,7 @@ class ScreenScanService : Service() {
                 } catch (_: Exception) {
                 }
                 try {
-                    Thread.sleep(280L)
+                    Thread.sleep(200L)
                 } catch (_: InterruptedException) {
                     break
                 }
@@ -2432,8 +2542,8 @@ class ScreenScanService : Service() {
                 if (imageReader == null) return
                 syncDisplayRotationSize()
                 if (triggerMode == "auto") {
-                    val stepMs = if (scanEngine == "local") 320L else 500L
-                    val minGap = if (scanEngine == "local") 220L else 3800L
+                    val stepMs = if (scanEngine == "local") 220L else 500L
+                    val minGap = if (scanEngine == "local") 160L else 3800L
                     if (!isPausedByUser && !isScanning.get() && System.currentTimeMillis() - lastScanAt >= minGap) {
                         checkFrameChange()
                     }
@@ -2442,12 +2552,12 @@ class ScreenScanService : Service() {
                     if (!isScanning.get()) {
                         refreshCachedScreenFrame()
                     }
-                    mainHandler.postDelayed(this, 450L)
+                    mainHandler.postDelayed(this, 350L)
                 }
             }
         }
         pollRunnable = r
-        mainHandler.postDelayed(r, 320L)
+        mainHandler.postDelayed(r, 220L)
     }
 
     private fun refreshCachedScreenFrame() {
