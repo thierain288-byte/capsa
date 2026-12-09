@@ -105,6 +105,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rgEngine: RadioGroup
     private lateinit var rbLocal: RadioButton
     private lateinit var rbServerAi: RadioButton
+    private lateinit var rgTrigger: RadioGroup
+    private lateinit var rbTriggerDisplay: RadioButton
+    private lateinit var rbTriggerAuto: RadioButton
     private lateinit var tvAuthBadge: TextView
     private lateinit var tvStatus: TextView
     private lateinit var btnStart: Button
@@ -157,8 +160,9 @@ class MainActivity : AppCompatActivity() {
             val slot = selectedRole()
             val platform = selectedPlatform()
             val engine = selectedEngine()
+            val triggerMode = selectedTriggerMode()
 
-            savePrefs(room, slot, platform, serverUrl, engine)
+            savePrefs(room, slot, platform, serverUrl, engine, triggerMode)
 
             val svcIntent = Intent(this, ScreenScanService::class.java).apply {
                 action = ScreenScanService.ACTION_START
@@ -169,10 +173,12 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ScreenScanService.EXTRA_PLATFORM, platform)
                 putExtra(ScreenScanService.EXTRA_SERVER_URL, serverUrl)
                 putExtra(ScreenScanService.EXTRA_SCAN_ENGINE, engine)
+                putExtra(ScreenScanService.EXTRA_TRIGGER_MODE, triggerMode)
             }
             ContextCompat.startForegroundService(this, svcIntent)
-            val engineLabel = if (engine == "local") "Lokal HP Tanpa Limit" else "AI Server"
-            tvStatus.text = "Aktif di Kamar $room ($slot · $engineLabel). Silakan buka PKV / IDNPoker!"
+            val engineLabel = if (engine == "local") "Lokal Cepat" else "AI Server"
+            val trigLabel = if (triggerMode == "display") "Tekan DISPLAY Induk" else "Otomatis"
+            tvStatus.text = "Aktif ($slot · $room · $engineLabel · $trigLabel). Buka PKV / IDNPoker!"
         } else {
             Toast.makeText(this, "Izin tangkap layar dibatalkan", Toast.LENGTH_SHORT).show()
         }
@@ -204,13 +210,17 @@ class MainActivity : AppCompatActivity() {
     private fun selectedEngine(): String =
         if (rgEngine.checkedRadioButtonId == rbServerAi.id) "server" else "local"
 
-    private fun savePrefs(room: String, role: String, platform: String, serverUrl: String, engine: String) {
+    private fun selectedTriggerMode(): String =
+        if (rgTrigger.checkedRadioButtonId == rbTriggerAuto.id) "auto" else "display"
+
+    private fun savePrefs(room: String, role: String, platform: String, serverUrl: String, engine: String, triggerMode: String) {
         getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit()
             .putString("room", room)
             .putString("slot", role)
             .putString("platform", platform)
             .putString("serverUrl", serverUrl)
             .putString("engine", engine)
+            .putString("triggerMode", triggerMode)
             .apply()
     }
 
@@ -220,7 +230,7 @@ class MainActivity : AppCompatActivity() {
             btnStart.text = "2. BUKA DISPLAY INDUK (APK TANPA LIMIT)"
             btnStop.visibility = View.GONE
         } else {
-            btnStart.text = "2. MULAI BACA LAYAR OTOMATIS"
+            btnStart.text = "2. MULAI SIAGA SCAN LAYAR"
             btnStop.visibility = View.VISIBLE
         }
     }
@@ -316,6 +326,16 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(rgEngine)
 
+        root.addView(label("Cara Tangkap Kartu (Anti Salah Deteksi):"))
+        rbTriggerDisplay = RadioButton(this).apply { id = View.generateViewId(); text = "Saat Tekan DISPLAY Induk (Paling Aman)"; setTextColor(Color.parseColor("#34D399")); setTypeface(null, Typeface.BOLD) }
+        rbTriggerAuto = RadioButton(this).apply { id = View.generateViewId(); text = "Otomatis Saat 13 Kartu Tampil di Meja"; setTextColor(Color.WHITE) }
+        rgTrigger = RadioGroup(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(rbTriggerDisplay)
+            addView(rbTriggerAuto)
+        }
+        root.addView(rgTrigger)
+
         root.addView(label("URL Server Sinkron:"))
         etServerUrl = EditText(this).apply {
             setText(ScreenScanService.DEFAULT_BASE_URL)
@@ -403,6 +423,10 @@ class MainActivity : AppCompatActivity() {
             "server" -> rgEngine.check(rbServerAi.id)
             else -> rgEngine.check(rbLocal.id)
         }
+        when (prefs.getString("triggerMode", "display")) {
+            "auto" -> rgTrigger.check(rbTriggerAuto.id)
+            else -> rgTrigger.check(rbTriggerDisplay.id)
+        }
         activeEngineMode = selectedEngine()
 
         rgEngine.setOnCheckedChangeListener { _, _ ->
@@ -421,7 +445,8 @@ class MainActivity : AppCompatActivity() {
             val platform = selectedPlatform()
             val serverUrl = currentServerUrl()
             val engine = selectedEngine()
-            savePrefs(room, role, platform, serverUrl, engine)
+            val triggerMode = selectedTriggerMode()
+            savePrefs(room, role, platform, serverUrl, engine, triggerMode)
 
             if (role == "induk") {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
@@ -816,15 +841,16 @@ object LocalCardReader {
         platform: String,
         maxCards: Int,
         preferredDeg: Int,
-        allowFallbackRotations: Boolean = true
+        allowFallbackRotations: Boolean = true,
+        stripOnly: Boolean = true
     ): Pair<List<String>, Int> {
         val firstBmp = rotateBitmap(src, preferredDeg)
         val firstRes = try {
-            scanSingleOrientation(firstBmp, platform, maxCards, skipTopBanner = true)
+            scanSingleOrientation(firstBmp, platform, maxCards, skipTopBanner = true, stripOnly = stripOnly)
         } finally {
             if (firstBmp !== src) firstBmp.recycle()
         }
-        if (firstRes.size >= 3 || !allowFallbackRotations) {
+        if (firstRes.size >= 9 || !allowFallbackRotations) {
             return firstRes to preferredDeg
         }
         var bestList = firstRes
@@ -833,7 +859,7 @@ object LocalCardReader {
             if (deg == preferredDeg) continue
             val rotated = rotateBitmap(src, deg)
             val res = try {
-                scanSingleOrientation(rotated, platform, maxCards, skipTopBanner = true)
+                scanSingleOrientation(rotated, platform, maxCards, skipTopBanner = true, stripOnly = stripOnly)
             } finally {
                 if (rotated !== src) rotated.recycle()
             }
@@ -841,7 +867,7 @@ object LocalCardReader {
                 bestList = res
                 bestDeg = deg
             }
-            if (bestList.size >= 4) break
+            if (bestList.size >= 9) break
         }
         return bestList to bestDeg
     }
@@ -1066,13 +1092,17 @@ object LocalCardReader {
         src: Bitmap,
         platform: String,
         maxCards: Int,
-        skipTopBanner: Boolean
+        skipTopBanner: Boolean,
+        stripOnly: Boolean = false
     ): List<String> {
         if (maxCards <= 13 && src.width > src.height) {
             val fastStrip = scanHorizontalCardStrip(src, maxCards)
-            if (fastStrip.size >= 8) {
+            if (fastStrip.size >= 9) {
                 return fastStrip
             }
+        }
+        if (stripOnly) {
+            return emptyList()
         }
         val bmp = cropAndZoomCardZone(src, skipTopBanner)
         return try {
@@ -1247,7 +1277,7 @@ object LocalCardReader {
             }
         }
 
-        if (cardSlices.size < 8) return emptyList()
+        if (cardSlices.size < 10) return emptyList()
 
         // 3. Extract isolated top-left rank glyph + clipped suit for every card slice
         val slots = mutableListOf<StripSlotMeta?>()
@@ -1517,6 +1547,7 @@ object LocalCardReader {
             }
             meta?.rankBmp?.recycle()
         }
+        if (finalList.size < 9) return emptyList()
         return finalList.take(maxCards)
     }
 
@@ -1947,6 +1978,7 @@ class ScreenScanService : Service() {
         const val EXTRA_PLATFORM = "platform"
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_SCAN_ENGINE = "scan_engine"
+        const val EXTRA_TRIGGER_MODE = "trigger_mode"
         const val EXTRA_STATUS_MSG = "status_msg"
 
         private const val CHANNEL_ID = "capsa_screen_scan"
@@ -1956,6 +1988,7 @@ class ScreenScanService : Service() {
     private var mediaProjection: MediaProjection? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var imageReader: ImageReader? = null
+    private var cachedScreenBmp: Bitmap? = null
     private val captureLock = Any()
 
     private var baseUrl = DEFAULT_BASE_URL
@@ -1963,6 +1996,7 @@ class ScreenScanService : Service() {
     private var slot = "p1"
     private var platform = "auto"
     private var scanEngine = "local"
+    @Volatile private var triggerMode = "display"
 
     private var capWidth = 720
     private var capHeight = 1280
@@ -1975,6 +2009,8 @@ class ScreenScanService : Service() {
     private var rotationLocked = false
     private var lastAltRotTryAt = 0L
     private var lastSentSignature = ""
+    @Volatile private var lastKnownScanSeq = -1
+    @Volatile private var lastKnownResetSeq = -1
     private val isScanning = AtomicBoolean(false)
     @Volatile private var isPausedByUser = false
 
@@ -1985,6 +2021,8 @@ class ScreenScanService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
+    private val triggerExecutor = Executors.newSingleThreadExecutor()
+    @Volatile private var triggerPollingActive = false
     private var pollRunnable: Runnable? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -2009,6 +2047,7 @@ class ScreenScanService : Service() {
                 slot = intent.getStringExtra(EXTRA_SLOT) ?: "p1"
                 platform = intent.getStringExtra(EXTRA_PLATFORM) ?: "auto"
                 scanEngine = intent.getStringExtra(EXTRA_SCAN_ENGINE) ?: "local"
+                triggerMode = intent.getStringExtra(EXTRA_TRIGGER_MODE) ?: "display"
                 baseUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: DEFAULT_BASE_URL).trimEnd('/')
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -2025,7 +2064,7 @@ class ScreenScanService : Service() {
                 }
 
                 try {
-                    val modeLabel = if (scanEngine == "local") "Lokal Cepat" else "AI Server"
+                    val modeLabel = if (triggerMode == "display") "Siaga DISPLAY Induk" else "Otomatis 13 Kartu"
                     startForegroundWithNotif("Aktif ($modeLabel): Kamar $roomCode ($slot)")
                     initMediaProjection(resultCode, resultData)
                     showFloatingCoin()
@@ -2327,9 +2366,64 @@ class ScreenScanService : Service() {
 
         worker.execute { LocalCardReader.warmUp() }
         startPolling()
-        mainHandler.postDelayed({
-            if (!isScanning.get() && !isPausedByUser) captureAndSendFrame(force = false)
-        }, 550L)
+        startRoomTriggerLoop()
+    }
+
+    private fun startRoomTriggerLoop() {
+        triggerPollingActive = true
+        lastKnownScanSeq = -1
+        lastKnownResetSeq = -1
+        triggerExecutor.execute {
+            while (triggerPollingActive && !Thread.currentThread().isInterrupted) {
+                try {
+                    val conn = (URL("$baseUrl/api/room/$roomCode/poll").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        val cookie = CookieManager.getInstance().getCookie(baseUrl)
+                        if (!cookie.isNullOrBlank()) {
+                            setRequestProperty("Cookie", cookie)
+                        }
+                        instanceFollowRedirects = false
+                        connectTimeout = 4000
+                        readTimeout = 4000
+                    }
+                    val code = conn.responseCode
+                    if (code in 200..299) {
+                        val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                        val obj = JSONObject(txt)
+                        val sSeq = obj.optInt("scanSeq", 0)
+                        val rSeq = obj.optInt("resetSeq", 0)
+                        if (lastKnownResetSeq == -1) {
+                            lastKnownResetSeq = rSeq
+                        } else if (rSeq > lastKnownResetSeq) {
+                            lastKnownResetSeq = rSeq
+                            lastSentSignature = ""
+                            lastCardsCount = 0
+                            updateFloatingCoin(0)
+                            mainHandler.post {
+                                updateStatus("Meja di-reset, siap ronde baru ($slot)")
+                            }
+                        }
+                        if (lastKnownScanSeq == -1) {
+                            lastKnownScanSeq = sSeq
+                        } else if (sSeq > lastKnownScanSeq) {
+                            lastKnownScanSeq = sSeq
+                            mainHandler.post {
+                                if (!isPausedByUser) {
+                                    captureAndSendFrame(force = true)
+                                }
+                            }
+                        }
+                    }
+                    conn.disconnect()
+                } catch (_: Exception) {
+                }
+                try {
+                    Thread.sleep(280L)
+                } catch (_: InterruptedException) {
+                    break
+                }
+            }
+        }
     }
 
     private fun startPolling() {
@@ -2337,16 +2431,47 @@ class ScreenScanService : Service() {
             override fun run() {
                 if (imageReader == null) return
                 syncDisplayRotationSize()
-                val stepMs = if (scanEngine == "local") 320L else 500L
-                val minGap = if (scanEngine == "local") 220L else 3800L
-                if (!isPausedByUser && !isScanning.get() && System.currentTimeMillis() - lastScanAt >= minGap) {
-                    checkFrameChange()
+                if (triggerMode == "auto") {
+                    val stepMs = if (scanEngine == "local") 320L else 500L
+                    val minGap = if (scanEngine == "local") 220L else 3800L
+                    if (!isPausedByUser && !isScanning.get() && System.currentTimeMillis() - lastScanAt >= minGap) {
+                        checkFrameChange()
+                    }
+                    mainHandler.postDelayed(this, stepMs)
+                } else {
+                    if (!isScanning.get()) {
+                        refreshCachedScreenFrame()
+                    }
+                    mainHandler.postDelayed(this, 450L)
                 }
-                mainHandler.postDelayed(this, stepMs)
             }
         }
         pollRunnable = r
         mainHandler.postDelayed(r, 320L)
+    }
+
+    private fun refreshCachedScreenFrame() {
+        val fresh = acquireLatestBitmap() ?: return
+        synchronized(captureLock) {
+            cachedScreenBmp?.recycle()
+            cachedScreenBmp = fresh
+        }
+    }
+
+    private fun acquireFrameOrCached(useCacheIfEmpty: Boolean): Bitmap? {
+        val fresh = acquireLatestBitmap()
+        if (fresh != null) {
+            synchronized(captureLock) {
+                cachedScreenBmp?.recycle()
+                cachedScreenBmp = fresh.copy(Bitmap.Config.ARGB_8888, false)
+            }
+            return fresh
+        }
+        if (!useCacheIfEmpty) return null
+        return synchronized(captureLock) {
+            val c = cachedScreenBmp
+            if (c != null && !c.isRecycled) c.copy(Bitmap.Config.ARGB_8888, false) else null
+        }
     }
 
     private fun acquireLatestBitmap(): Bitmap? {
@@ -2380,7 +2505,7 @@ class ScreenScanService : Service() {
     }
 
     private fun checkFrameChange() {
-        val bmp = acquireLatestBitmap() ?: return
+        val bmp = acquireFrameOrCached(useCacheIfEmpty = false) ?: return
         val thumb = Bitmap.createScaledBitmap(bmp, 32, 18, false)
         bmp.recycle()
 
@@ -2422,7 +2547,7 @@ class ScreenScanService : Service() {
     }
 
     private fun captureAndSendFrame(force: Boolean) {
-        val bmp = acquireLatestBitmap() ?: return
+        val bmp = acquireFrameOrCached(useCacheIfEmpty = force) ?: return
         if (!isScanning.compareAndSet(false, true)) {
             bmp.recycle()
             return
@@ -2441,9 +2566,10 @@ class ScreenScanService : Service() {
                             platform,
                             13,
                             preferredRotationDeg,
-                            allowFallbackRotations = allowAltRot
+                            allowFallbackRotations = allowAltRot,
+                            stripOnly = true
                         )
-                        if (res.size >= 3) {
+                        if (res.size >= 9) {
                             preferredRotationDeg = usedDeg
                             rotationLocked = true
                         }
@@ -2474,9 +2600,9 @@ class ScreenScanService : Service() {
                         val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
                         updateStatus("Terkirim ${cards.size}/13 ke Induk ($roomCode · $tag): ${cards.joinToString(" ")}")
                     }
-                } else {
+                } else if (force) {
                     mainHandler.post {
-                        updateStatus("Menunggu kartu di layar ($slot · Koin Siap)")
+                        updateStatus("Kartu 13 lembar belum tampil di meja ($slot)")
                     }
                 }
             } catch (e: Exception) {
@@ -2585,10 +2711,13 @@ class ScreenScanService : Service() {
     }
 
     private fun cleanup() {
+        triggerPollingActive = false
         pollRunnable?.let { mainHandler.removeCallbacks(it) }
         pollRunnable = null
         mainHandler.post { removeFloatingCoinImmediate() }
         synchronized(captureLock) {
+            cachedScreenBmp?.recycle()
+            cachedScreenBmp = null
             virtualDisplay?.release()
             virtualDisplay = null
             imageReader?.close()
@@ -2600,6 +2729,7 @@ class ScreenScanService : Service() {
 
     override fun onDestroy() {
         cleanup()
+        triggerExecutor.shutdownNow()
         worker.shutdownNow()
         super.onDestroy()
     }
