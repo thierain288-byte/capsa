@@ -1146,7 +1146,7 @@ object LocalCardReader {
                 else -> normalizeRankToken(clean) ?: "10"
             }
         }
-        val strongPixel = pixelGuess != null && (pixelScore >= 0.76f || (pixelScore >= 0.67f && (pixelScore - altScore) >= 0.05f))
+        val strongPixel = pixelGuess != null && (pixelScore >= 0.74f || (pixelScore >= 0.64f && (pixelScore - altScore) >= 0.03f))
         if (rawTrim == "b") return if (pixelGuess == "8" || pixelGuess == "6") pixelGuess else "6"
         if (rawTrim == "g" || rawTrim == "q") return if (pixelGuess == "Q" && pixelScore >= 0.64f) "Q" else "9"
         if (rawTrim == "j") return "J"
@@ -1315,6 +1315,8 @@ object LocalCardReader {
         val ur = density(0.18f, 0.45f, 0.55f, 1.0f)
         val ll = density(0.55f, 0.82f, 0.0f, 0.45f)
         val lr = density(0.55f, 0.82f, 0.55f, 1.0f)
+        val urGap = density(0.22f, 0.36f, 0.70f, 1.0f)
+        val llGap = density(0.64f, 0.78f, 0.0f, 0.30f)
 
         // Score against canonical 10x14 bitmask templates
         val bestPerRank = HashMap<String, Float>(16)
@@ -1356,19 +1358,39 @@ object LocalCardReader {
         }
 
         if (topRank != null && topScore >= 0.56f) {
+            var structuralSure = false
             val resolved = when (topRank) {
-                "3", "5" -> if (ul >= 0.48f && ur <= 0.25f) "5" else if (ur >= 0.45f && ul <= 0.30f) "3" else topRank
+                "3", "5" -> {
+                    if (ul >= 0.48f && ur <= 0.25f) {
+                        structuralSure = true; "5"
+                    } else if (ur >= 0.45f && ul <= 0.30f) {
+                        structuralSure = true; "3"
+                    } else topRank
+                }
                 "6", "8", "9" -> when {
-                    ur <= 0.38f && ul >= 0.48f && lr >= 0.45f -> "6"
-                    ll <= 0.34f && lr >= 0.48f && ur >= 0.45f -> "9"
-                    ul >= 0.46f && ur >= 0.46f && ll >= 0.44f && lr >= 0.44f -> "8"
+                    u2 <= 0.36f && l2 >= 0.45f && (urGap <= 0.30f || ul >= 0.52f) -> {
+                        structuralSure = true; "6"
+                    }
+                    l2 <= 0.38f && u2 >= 0.45f && (llGap <= 0.30f || lr >= 0.52f) -> {
+                        structuralSure = true; "9"
+                    }
+                    u2 >= 0.48f && l2 >= 0.48f && urGap >= 0.34f && llGap >= 0.34f -> {
+                        structuralSure = true; "8"
+                    }
                     else -> topRank
                 }
-                "7", "J" -> if (ul <= 0.16f && l2 >= 0.35f) "J" else if (top >= 0.48f && bot <= 0.30f) "7" else topRank
+                "7", "J" -> {
+                    if (ul <= 0.16f && l2 >= 0.35f) {
+                        structuralSure = true; "J"
+                    } else if (top >= 0.48f && bot <= 0.30f) {
+                        structuralSure = true; "7"
+                    } else topRank
+                }
                 else -> topRank
             }
-            if (topScore >= 0.66f || (topScore - secondScore) >= 0.03f) {
-                return PixelRankMatch(resolved, topScore, secondRank, secondScore)
+            val finalScore = if (structuralSure) max(topScore, 0.85f) else topScore
+            if (finalScore >= 0.66f || (topScore - secondScore) >= 0.03f) {
+                return PixelRankMatch(resolved, finalScore, secondRank, secondScore)
             }
         }
 
@@ -1378,16 +1400,16 @@ object LocalCardReader {
             top >= 0.55f && bot <= 0.28f && l2 <= 0.15f -> "7"
             m2 >= 0.60f && u2 <= 0.45f && top <= 0.38f -> "4"
             u2 >= 0.65f && m2 >= 0.60f && l2 >= 0.35f && ll >= 0.60f -> "Q"
-            l2 >= 0.65f && u2 >= 0.65f && m2 <= 0.35f -> "8"
-            l2 >= 0.60f && ul >= 0.52f && ur <= 0.45f && u2 <= 0.55f -> "6"
-            u2 >= 0.65f && l2 <= 0.45f && lr >= 0.55f -> "9"
+            l2 >= 0.50f && u2 >= 0.50f && urGap >= 0.36f && llGap >= 0.36f && m2 <= 0.38f -> "8"
+            l2 >= 0.50f && u2 <= 0.36f && urGap <= 0.28f && ul >= 0.48f -> "6"
+            u2 >= 0.50f && l2 <= 0.38f && llGap <= 0.28f && lr >= 0.48f -> "9"
             ul >= 0.45f && ur <= 0.24f && top >= 0.55f -> "5"
             ur >= 0.45f && ul <= 0.26f && top >= 0.55f -> "3"
             ul >= 0.45f && ll >= 0.45f && m2 <= 0.50f && top >= 0.42f -> "K"
             top <= 0.38f && bot <= 0.42f && l2 >= 0.55f && ll >= 0.45f && lr >= 0.45f -> "A"
             else -> null
         }
-        return PixelRankMatch(topo, if (topo != null) 0.62f else 0f, topRank, topScore)
+        return PixelRankMatch(topo, if (topo != null) 0.68f else 0f, topRank, topScore)
     }
 
     private fun scanHorizontalCardStrip(src: Bitmap, maxCards: Int): List<String> {
@@ -1570,7 +1592,7 @@ object LocalCardReader {
             val cornerX0 = (slice.first + inset).coerceAtMost(sw - 1)
             val cornerX1 = (slice.first + cornerW).coerceAtMost(min(slice.last, sw - 1))
             val ry0 = (cardTop + inset).coerceAtMost(stripH - 1)
-            val ry1 = (cardTop + (stripH * 0.38f).toInt()).coerceAtMost(stripH - 1)
+            val ry1 = (cardTop + (stripH * 0.35f).toInt()).coerceAtMost(stripH - 1)
             if (cornerX1 - cornerX0 < 6 || ry1 - ry0 < 8) {
                 slots.add(null)
                 continue
@@ -1653,6 +1675,7 @@ object LocalCardReader {
             var rankRed = 0
             var rankDark = 0
             var rankBlue = 0
+            val rowHitCounts = IntArray(ry1 - ry0 + 1)
             for (ry in ry0..ry1) {
                 val off = ry * sw
                 var rowHits = 0
@@ -1667,11 +1690,29 @@ object LocalCardReader {
                         }
                     }
                 }
-                if (rowHits >= 1) {
+                rowHitCounts[ry - ry0] = rowHits
+                val minHits = if (rTop != -1 && ry - rTop >= max(8, (stripH * 0.16f).toInt())) 2 else 1
+                if (rowHits >= minHits) {
                     if (rTop == -1) rTop = ry
                     rBot = ry
                 } else if (rTop != -1 && rBot - rTop >= max(6, stripH / 16)) {
                     break
+                }
+            }
+            if (rTop != -1 && rBot - rTop > (stripH * 0.295f).toInt()) {
+                val vStart = (rTop + (stripH * 0.17f).toInt()).coerceAtLeast(rTop + 4)
+                val vEnd = (rTop + (stripH * 0.28f).toInt()).coerceAtMost(rBot)
+                var bestValley = -1
+                var minValleyHits = Int.MAX_VALUE
+                for (ry in vStart..vEnd) {
+                    val hits = rowHitCounts[ry - ry0]
+                    if (hits < minValleyHits) {
+                        minValleyHits = hits
+                        bestValley = ry
+                    }
+                }
+                if (bestValley != -1 && minValleyHits <= max(2, (rx1 - rx0 + 1) / 5)) {
+                    rBot = (bestValley - 1).coerceAtLeast(rTop + 5)
                 }
             }
             if (rTop == -1 || rBot - rTop < 5 || rankRed + rankDark + rankBlue < 4) {
