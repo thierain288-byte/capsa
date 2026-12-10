@@ -982,6 +982,46 @@ object LocalCardReader {
         return 0
     }
 
+    private fun classifyCornerInkPixel(p: Int, forcedInk: Int, cardWhiteLum: Int): Int {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val lum = (r * 30 + g * 59 + b * 11) / 100
+        val rg = r - g
+        val rb = r - b
+        val minGb = min(g, b)
+        val darkCut = (cardWhiteLum * 0.78f).toInt().coerceIn(135, 184)
+        if (forcedInk == 1) {
+            return if (r > 60 && rg >= 16 && (r - minGb) >= 20 && (rg * 100 >= rb * 58) && minGb < cardWhiteLum - 16) 1 else 0
+        }
+        if (forcedInk == 3) {
+            return if (b - r >= 22 && b - g >= 10 && lum < cardWhiteLum - 20) 3 else 0
+        }
+        if (forcedInk == 2) {
+            if (lum < darkCut && rb < 32) return 2
+            if (g - r >= 16 && g - b >= 10 && lum < cardWhiteLum - 20) return 2
+            return 0
+        }
+        if (r > 60 && rg >= 22 && (r - minGb) >= 24 && (rg * 100 >= rb * 60) && minGb < cardWhiteLum - 18) return 1
+        if (b - r >= 24 && b - g >= 12 && lum < cardWhiteLum - 20) return 3
+        if (lum < darkCut && rb < 32) return 2
+        if (g - r >= 16 && g - b >= 10 && lum < cardWhiteLum - 20) return 2
+        return 0
+    }
+
+    private fun cornerInkGray(p: Int, forcedInk: Int, cardWhiteLum: Int): Int {
+        val r = (p shr 16) and 0xFF
+        val g = (p shr 8) and 0xFF
+        val b = p and 0xFF
+        val sig = when (forcedInk) {
+            1 -> min(g, b)
+            3 -> r
+            else -> (r * 30 + g * 59 + b * 11) / 100
+        }
+        val maxSig = (cardWhiteLum - 16).coerceAtLeast(90)
+        return ((sig * 120) / maxSig).coerceIn(0, 128)
+    }
+
     private fun cropAndZoomCardZone(src: Bitmap, skipTopBanner: Boolean): Bitmap {
         val sw = src.width
         val sh = src.height
@@ -1153,10 +1193,11 @@ object LocalCardReader {
         normalizeRankToken(clean)?.let { tok ->
             if (strongPixel && pixelGuess != null && pixelGuess != tok) {
                 val twinAQ = tok in setOf("A", "Q") && pixelGuess in setOf("A", "Q")
+                val twin4QA = tok in setOf("4", "Q", "A") && pixelGuess in setOf("4", "Q", "A")
                 val twin689Q = tok in setOf("6", "8", "9", "Q") && pixelGuess in setOf("6", "8", "9", "Q")
                 val twin358 = tok in setOf("3", "5", "8") && pixelGuess in setOf("3", "5", "8")
                 val twin7J = tok in setOf("7", "J") && pixelGuess in setOf("7", "J")
-                if (twinAQ || twin689Q || twin358 || twin7J) return pixelGuess
+                if (twinAQ || twin4QA || twin689Q || twin358 || twin7J) return pixelGuess
             }
             return tok
         }
@@ -1165,8 +1206,8 @@ object LocalCardReader {
             "S" -> if (pixelGuess == "5" || pixelGuess == "3" || pixelGuess == "8") pixelGuess else "5"
             "B" -> if (pixelGuess == "6" || pixelGuess == "9" || pixelGuess == "8" || pixelGuess == "Q") pixelGuess else "8"
             "G" -> if (pixelGuess == "9" || pixelGuess == "6" || pixelGuess == "Q" || pixelGuess == "8") pixelGuess else "6"
-            "O", "0" -> if (pixelGuess == "Q" || pixelGuess == "8" || pixelGuess == "6" || pixelGuess == "9") pixelGuess else "Q"
-            "D", "C" -> if (pixelGuess == "Q") "Q" else pixelGuess
+            "O", "0" -> if (pixelGuess == "Q" || pixelGuess == "8" || pixelGuess == "6" || pixelGuess == "9" || pixelGuess == "4") pixelGuess else "Q"
+            "D", "C", "U" -> if (pixelGuess == "Q") "Q" else pixelGuess
             "E" -> if (pixelGuess == "3" || pixelGuess == "5") pixelGuess else "3"
             "H", "R" -> if (pixelGuess == "K" || pixelGuess == "A") pixelGuess else pixelGuess
             "I", "L", "1", "]" -> if (pixelGuess == "J") "J" else pixelGuess
@@ -1180,6 +1221,7 @@ object LocalCardReader {
             "3" to intArrayOf(1023, 1023, 1023, 782, 28, 126, 255, 3, 1, 1, 1, 967, 511, 254),
             "3" to intArrayOf(504, 1020, 774, 6, 30, 124, 126, 31, 3, 3, 387, 967, 510, 252),
             "4" to intArrayOf(12, 30, 30, 62, 126, 238, 238, 462, 1023, 1023, 1023, 30, 30, 30),
+            "4" to intArrayOf(12, 28, 28, 60, 124, 100, 196, 452, 460, 479, 1023, 7, 14, 31),
             "5" to intArrayOf(1022, 1022, 1020, 768, 1020, 1022, 911, 3, 1, 1, 3, 775, 991, 510),
             "5" to intArrayOf(510, 510, 384, 384, 1016, 1020, 414, 7, 3, 3, 387, 967, 510, 252),
             "6" to intArrayOf(120, 254, 510, 384, 1016, 1020, 1022, 903, 899, 387, 391, 510, 252, 120),
@@ -1191,11 +1233,14 @@ object LocalCardReader {
             "Q" to intArrayOf(124, 254, 510, 390, 390, 390, 390, 966, 998, 1022, 446, 479, 255, 127),
             "Q" to intArrayOf(248, 396, 388, 390, 262, 262, 390, 390, 966, 1014, 414, 414, 255, 121),
             "Q" to intArrayOf(252, 486, 451, 387, 387, 387, 387, 387, 995, 1011, 511, 159, 15, 15),
+            "Q" to intArrayOf(124, 252, 390, 260, 774, 260, 260, 262, 966, 1022, 446, 396, 511, 252),
             "K" to intArrayOf(1007, 1007, 390, 398, 408, 440, 504, 504, 504, 460, 398, 390, 975, 975),
             "K" to intArrayOf(830, 828, 796, 824, 888, 1008, 1008, 992, 956, 828, 814, 798, 775, 775),
+            "K" to intArrayOf(397, 975, 134, 132, 152, 176, 240, 240, 248, 140, 128, 134, 967, 975),
             "A" to intArrayOf(56, 56, 56, 124, 108, 108, 108, 102, 198, 254, 254, 195, 999, 999),
             "A" to intArrayOf(120, 120, 124, 252, 254, 478, 462, 454, 390, 391, 1023, 1023, 1023, 771),
-            "A" to intArrayOf(112, 112, 120, 248, 248, 476, 460, 452, 390, 390, 1022, 1022, 1023, 775)
+            "A" to intArrayOf(112, 112, 120, 248, 248, 476, 460, 452, 390, 390, 1022, 1022, 1023, 775),
+            "A" to intArrayOf(48, 112, 112, 112, 120, 88, 92, 204, 204, 252, 252, 510, 967, 975)
         )
     }
 
@@ -1205,7 +1250,7 @@ object LocalCardReader {
         gh: Int
     ): PixelRankMatch {
         if (gw < 4 || gh < 8) return PixelRankMatch(null, 0f, null, 0f)
-        if (gw >= gh * 0.98f) return PixelRankMatch("10", 1f, null, 0f)
+        if (gw >= gh * 1.14f) return PixelRankMatch("10", 1f, null, 0f)
 
         // Tight-trim single-pixel noise margins inside glyph box
         var x0 = 0
@@ -1317,6 +1362,7 @@ object LocalCardReader {
         val lr = density(0.55f, 0.82f, 0.55f, 1.0f)
         val urGap = density(0.22f, 0.36f, 0.70f, 1.0f)
         val llGap = density(0.64f, 0.78f, 0.0f, 0.30f)
+        val botLeft = density(0.74f, 0.98f, 0.0f, 0.42f)
 
         // Score against canonical 10x14 bitmask templates
         val bestPerRank = HashMap<String, Float>(16)
@@ -1367,6 +1413,17 @@ object LocalCardReader {
                         structuralSure = true; "3"
                     } else topRank
                 }
+                "4", "Q", "A" -> {
+                    if (topRank == "4" && botLeft >= 0.24f && ll >= 0.28f && bot >= 0.34f) {
+                        if (u2 >= 0.42f && lr >= 0.34f) {
+                            structuralSure = true; "Q"
+                        } else if (top <= 0.30f && lr >= 0.42f) {
+                            structuralSure = true; "A"
+                        } else topRank
+                    } else if (topRank == "Q" && botLeft <= 0.16f && top <= 0.28f && bot <= 0.32f && ur <= 0.48f) {
+                        structuralSure = true; "4"
+                    } else topRank
+                }
                 "6", "8", "9" -> when {
                     u2 <= 0.36f && l2 >= 0.45f && (urGap <= 0.30f || ul >= 0.52f) -> {
                         structuralSure = true; "6"
@@ -1398,8 +1455,8 @@ object LocalCardReader {
             ul <= 0.15f && u2 == 0f && m2 == 0f && l2 >= 0.40f -> "J"
             bot >= 0.65f && m2 <= 0.15f -> "2"
             top >= 0.55f && bot <= 0.28f && l2 <= 0.15f -> "7"
-            m2 >= 0.60f && u2 <= 0.45f && top <= 0.38f -> "4"
-            u2 >= 0.65f && m2 >= 0.60f && l2 >= 0.35f && ll >= 0.60f -> "Q"
+            m2 >= 0.60f && u2 <= 0.45f && top <= 0.38f && botLeft <= 0.20f -> "4"
+            u2 >= 0.55f && m2 >= 0.55f && l2 >= 0.35f && ll >= 0.50f && botLeft >= 0.24f -> "Q"
             l2 >= 0.50f && u2 >= 0.50f && urGap >= 0.36f && llGap >= 0.36f && m2 <= 0.38f -> "8"
             l2 >= 0.50f && u2 <= 0.36f && urGap <= 0.28f && ul >= 0.48f -> "6"
             u2 >= 0.50f && l2 <= 0.38f && llGap <= 0.28f && lr >= 0.48f -> "9"
@@ -1587,7 +1644,7 @@ object LocalCardReader {
                 }
             }
 
-            val inset = max(3, (stripH * 0.045f).toInt())
+            val inset = max(2, (stripH * 0.032f).toInt())
             val cornerW = min((cw * 0.86f).toInt(), (stripH * 0.36f).toInt()).coerceAtLeast(10)
             val cornerX0 = (slice.first + inset).coerceAtMost(sw - 1)
             val cornerX1 = (slice.first + cornerW).coerceAtMost(min(slice.last, sw - 1))
@@ -1596,6 +1653,31 @@ object LocalCardReader {
             if (cornerX1 - cornerX0 < 6 || ry1 - ry0 < 8) {
                 slots.add(null)
                 continue
+            }
+
+            // Measure local neutral card face brightness so thin/anti-aliased strokes extract cleanly under screen glare
+            val whiteLums = IntArray((ry1 - ry0 + 1) * (cornerX1 - cornerX0 + 1))
+            var whiteLumCount = 0
+            for (ry in ry0..ry1) {
+                val off = ry * sw
+                for (x in cornerX0..cornerX1) {
+                    val p = stripPixels[off + x]
+                    val r = (p shr 16) and 0xFF
+                    val g = (p shr 8) and 0xFF
+                    val b = p and 0xFF
+                    val maxC = max(r, max(g, b))
+                    val minC = min(r, min(g, b))
+                    val lum = (r * 30 + g * 59 + b * 11) / 100
+                    if (maxC - minC < 45 && lum >= 150) {
+                        whiteLums[whiteLumCount++] = lum
+                    }
+                }
+            }
+            val cardWhiteLum = if (whiteLumCount >= 8) {
+                java.util.Arrays.sort(whiteLums, 0, whiteLumCount)
+                whiteLums[(whiteLumCount * 3) / 4].coerceIn(170, 252)
+            } else {
+                228
             }
 
             // Detect dominant ink color strictly in pure top-left rank zone (before portrait frame/crown)
@@ -1607,7 +1689,7 @@ object LocalCardReader {
             for (ry in ry0..fy1) {
                 val off = ry * sw
                 for (x in cornerX0..fx1) {
-                    when (classifyInkPixel(stripPixels[off + x])) {
+                    when (classifyCornerInkPixel(stripPixels[off + x], 0, cardWhiteLum)) {
                         1 -> leftRed += 1
                         3 -> leftBlue += 1
                         2 -> leftDark += 1
@@ -1615,8 +1697,9 @@ object LocalCardReader {
                 }
             }
             val forcedInk = when {
-                leftRed > (leftDark * 1.4f).toInt() && leftRed >= 6 -> 1
-                leftBlue > (leftDark * 1.4f).toInt() && leftBlue >= 6 -> 3
+                leftRed > (leftDark * 1.4f).toInt() && leftRed >= 5 -> 1
+                leftBlue > (leftDark * 1.4f).toInt() && leftBlue >= 5 -> 3
+                leftDark >= 5 -> 2
                 else -> 0
             }
 
@@ -1627,8 +1710,7 @@ object LocalCardReader {
             for (ry in ry0..ryCinkMax) {
                 val off = ry * sw
                 for (x in cornerX0..cornerX1) {
-                    val cls = classifyInkPixel(stripPixels[off + x])
-                    if (if (forcedInk != 0) cls == forcedInk else cls != 0) {
+                    if (classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum) != 0) {
                         cInk[x - cornerX0] += 1
                     }
                 }
@@ -1637,8 +1719,7 @@ object LocalCardReader {
                 for (ry in (ryCinkMax + 1)..ry1) {
                     val off = ry * sw
                     for (x in cornerX0..cornerX1) {
-                        val cls = classifyInkPixel(stripPixels[off + x])
-                        if (if (forcedInk != 0) cls == forcedInk else cls != 0) {
+                        if (classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum) != 0) {
                             cInk[x - cornerX0] += 1
                         }
                     }
@@ -1649,7 +1730,7 @@ object LocalCardReader {
             var inkLastCol = -1
             var emptyCols = 0
             val maxInternalGap = max(4, (stripH * 0.055f).toInt())
-            val singleGlyphMinW = max(6, (stripH * 0.105f).toInt())
+            val singleGlyphMinW = max(6, (stripH * 0.095f).toInt())
             for (c in 0 until cW) {
                 if (cInk[c] >= 2) {
                     if (inkFirstCol == -1) inkFirstCol = c
@@ -1672,6 +1753,8 @@ object LocalCardReader {
             val rx1 = cornerX0 + inkLastCol
             var rTop = -1
             var rBot = -1
+            var emptyRows = 0
+            val minRankH = max(10, (stripH * 0.165f).toInt())
             var rankRed = 0
             var rankDark = 0
             var rankBlue = 0
@@ -1680,8 +1763,8 @@ object LocalCardReader {
                 val off = ry * sw
                 var rowHits = 0
                 for (x in rx0..rx1) {
-                    val cls = classifyInkPixel(stripPixels[off + x])
-                    if (if (forcedInk != 0) cls == forcedInk else cls != 0) {
+                    val cls = classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum)
+                    if (cls != 0) {
                         rowHits += 1
                         when (cls) {
                             1 -> rankRed += 1
@@ -1695,8 +1778,13 @@ object LocalCardReader {
                 if (rowHits >= minHits) {
                     if (rTop == -1) rTop = ry
                     rBot = ry
-                } else if (rTop != -1 && rBot - rTop >= max(6, stripH / 16)) {
-                    break
+                    emptyRows = 0
+                } else if (rTop != -1) {
+                    emptyRows += 1
+                    val curH = rBot - rTop + 1
+                    if ((curH >= minRankH && emptyRows >= 1) || emptyRows >= 2) {
+                        break
+                    }
                 }
             }
             if (rTop != -1 && rBot - rTop > (stripH * 0.295f).toInt()) {
@@ -1731,14 +1819,15 @@ object LocalCardReader {
                 rankIsRed,
                 rankIsBlue,
                 maxRightX = min(cornerX1, rx1 + max(2, (stripH * 0.025f).toInt())),
-                forcedInkClass = forcedInk
+                forcedInkClass = forcedInk,
+                cardWhiteLum = cardWhiteLum
             )
             if (suitRes == null) {
                 slots.add(null)
                 continue
             }
 
-            // Build crisp pure-black-on-pure-white scaled rank tile (bulk array, fast) + pixel topology backup
+            // Build anti-aliased high-contrast scaled rank tile for OCR + clean boolean mask for pixel topology
             val gw = (rx1 - rx0 + 1).coerceAtLeast(2)
             val gh = (rBot - rTop + 1).coerceAtLeast(2)
             val glyphPx = IntArray(gw * gh)
@@ -1747,10 +1836,16 @@ object LocalCardReader {
                 val srcOff = (rTop + gy) * sw + rx0
                 val dstOff = gy * gw
                 for (gx in 0 until gw) {
-                    val cls = classifyInkPixel(stripPixels[srcOff + gx])
-                    val on = if (forcedInk != 0) cls == forcedInk else cls != 0
+                    val p = stripPixels[srcOff + gx]
+                    val cls = classifyCornerInkPixel(p, forcedInk, cardWhiteLum)
+                    val on = cls != 0
                     mask[dstOff + gx] = on
-                    glyphPx[dstOff + gx] = if (on) Color.BLACK else Color.WHITE
+                    glyphPx[dstOff + gx] = if (on) {
+                        val v = cornerInkGray(p, forcedInk, cardWhiteLum)
+                        Color.rgb(v, v, v)
+                    } else {
+                        Color.WHITE
+                    }
                 }
             }
             val rawGlyph = Bitmap.createBitmap(glyphPx, gw, gh, Bitmap.Config.ARGB_8888)
@@ -1888,32 +1983,78 @@ object LocalCardReader {
             }
         }
 
-        // 6. Instant sub-millisecond pixel-shape fallback + duplicate twin recovery
+        // 6. Instant sub-millisecond pixel-shape fallback + bidirectional duplicate collision recovery
+        val slotConf = FloatArray(slots.size)
         for (i in slots.indices) {
             val meta = slots[i] ?: continue
-            if (slotRank[i] == null) {
+            val rk = slotRank[i]
+            if (rk == null) {
                 slotRank[i] = if (meta.isWideTen) "10" else meta.pixelGuess
+                slotConf[i] = if (meta.isWideTen) 0.92f else meta.pixelScore * 0.9f
+            } else {
+                slotConf[i] = when {
+                    meta.isWideTen && rk == "10" -> 0.96f
+                    rk == meta.pixelGuess -> 0.78f + meta.pixelScore * 0.22f
+                    meta.pixelGuess != null && (meta.pixelScore - meta.altScore) >= 0.04f -> 0.62f
+                    else -> 0.80f
+                }
             }
         }
 
-        val finalList = linkedSetOf<String>()
+        val placedSlotByCode = LinkedHashMap<String, Int>()
+        val finalBySlot = arrayOfNulls<String>(slots.size)
+        fun altCodeFor(slotIdx: Int, excludeCode: String): String? {
+            val meta = slots[slotIdx] ?: return null
+            val suit = meta.suit
+            val pxCand = if (meta.pixelScore >= 0.56f) meta.pixelGuess?.let { it + suit } else null
+            if (pxCand != null && pxCand != excludeCode && !placedSlotByCode.containsKey(pxCand)) {
+                return pxCand
+            }
+            val altCand = if (meta.altScore >= 0.58f) meta.altGuess?.let { it + suit } else null
+            if (altCand != null && altCand != excludeCode && !placedSlotByCode.containsKey(altCand)) {
+                return altCand
+            }
+            return null
+        }
+
         for (i in slots.indices) {
             val meta = slots[i]
             val rk = slotRank[i]
             if (meta != null && rk != null) {
                 val primary = rk + meta.suit
-                if (!finalList.add(primary)) {
-                    val pxCand = meta.pixelGuess?.let { it + meta.suit }
-                    val altCand = if (meta.altScore >= 0.60f) meta.altGuess?.let { it + meta.suit } else null
-                    if (pxCand != null && !finalList.contains(pxCand)) {
-                        finalList.add(pxCand)
-                    } else if (altCand != null && !finalList.contains(altCand)) {
-                        finalList.add(altCand)
+                val existingIdx = placedSlotByCode[primary]
+                if (existingIdx == null) {
+                    placedSlotByCode[primary] = i
+                    finalBySlot[i] = primary
+                } else {
+                    val altPrev = if (slotConf[i] > slotConf[existingIdx]) altCodeFor(existingIdx, primary) else null
+                    if (altPrev != null) {
+                        placedSlotByCode.remove(primary)
+                        placedSlotByCode[altPrev] = existingIdx
+                        finalBySlot[existingIdx] = altPrev
+                        placedSlotByCode[primary] = i
+                        finalBySlot[i] = primary
+                    } else {
+                        val altCurr = altCodeFor(i, primary)
+                        if (altCurr != null) {
+                            placedSlotByCode[altCurr] = i
+                            finalBySlot[i] = altCurr
+                        } else {
+                            val altPrevFallback = altCodeFor(existingIdx, primary)
+                            if (altPrevFallback != null) {
+                                placedSlotByCode.remove(primary)
+                                placedSlotByCode[altPrevFallback] = existingIdx
+                                finalBySlot[existingIdx] = altPrevFallback
+                                placedSlotByCode[primary] = i
+                                finalBySlot[i] = primary
+                            }
+                        }
                     }
                 }
             }
             meta?.rankBmp?.recycle()
         }
+        val finalList = finalBySlot.filterNotNull()
         if (finalList.size < 9) return emptyList()
         return finalList.take(maxCards)
     }
@@ -2090,7 +2231,8 @@ object LocalCardReader {
         rankIsRed: Boolean,
         rankIsBlue: Boolean,
         maxRightX: Int = w - 1,
-        forcedInkClass: Int = 0
+        forcedInkClass: Int = 0,
+        cardWhiteLum: Int = 228
     ): Pair<String, Float>? {
         val rh = max(box.height(), 12)
         val rw = max(box.width(), 10)
@@ -2115,8 +2257,8 @@ object LocalCardReader {
             val rowOff = y * w
             var rowInk = 0
             for (x in sx0..sx1) {
-                val cls = classifyInkPixel(pixels[rowOff + x])
-                if (if (forcedInkClass != 0) cls == forcedInkClass else cls != 0) rowInk += 1
+                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum)
+                if (cls != 0) rowInk += 1
             }
             if (rowInk >= 2) {
                 if (inkStartY == -1) inkStartY = y
@@ -2143,8 +2285,8 @@ object LocalCardReader {
         for (y in inkStartY..inkEndY) {
             val rowOff = y * w
             for (x in sx0..sx1) {
-                val cls = classifyInkPixel(pixels[rowOff + x])
-                if (if (forcedInkClass != 0) cls == forcedInkClass else cls != 0) {
+                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum)
+                if (cls != 0) {
                     colCounts[x - sx0] += 1
                     when (cls) {
                         1 -> redCnt += 1
@@ -2218,8 +2360,8 @@ object LocalCardReader {
             var runs = 0
             for (c in 0 until suitW) {
                 val x = sx0 + cLeft + c
-                val cls = classifyInkPixel(pixels[rowOff + x])
-                val on = if (forcedInkClass != 0) cls == forcedInkClass else cls != 0
+                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum)
+                val on = cls != 0
                 if (on) {
                     totalInk += 1
                     if (leftMost == -1) leftMost = c
