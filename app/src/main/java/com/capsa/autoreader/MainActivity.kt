@@ -1196,8 +1196,9 @@ object LocalCardReader {
                 val twin4QA = tok in setOf("4", "Q", "A") && pixelGuess in setOf("4", "Q", "A")
                 val twin689Q = tok in setOf("6", "8", "9", "Q") && pixelGuess in setOf("6", "8", "9", "Q")
                 val twin358 = tok in setOf("3", "5", "8") && pixelGuess in setOf("3", "5", "8")
+                val twin56 = tok in setOf("5", "6") && pixelGuess in setOf("5", "6")
                 val twin7J = tok in setOf("7", "J") && pixelGuess in setOf("7", "J")
-                if (twinAQ || twin4QA || twin689Q || twin358 || twin7J) return pixelGuess
+                if (twinAQ || twin4QA || twin689Q || twin358 || twin56 || twin7J) return pixelGuess
             }
             return tok
         }
@@ -1220,15 +1221,21 @@ object LocalCardReader {
             "2" to intArrayOf(120, 254, 391, 771, 771, 6, 28, 56, 112, 192, 384, 387, 1023, 1023),
             "3" to intArrayOf(1023, 1023, 1023, 782, 28, 126, 255, 3, 1, 1, 1, 967, 511, 254),
             "3" to intArrayOf(504, 1020, 774, 6, 30, 124, 126, 31, 3, 3, 387, 967, 510, 252),
+            "3" to intArrayOf(1023, 1022, 780, 48, 120, 254, 6, 3, 1, 3, 3, 775, 910, 252),
+            "3" to intArrayOf(1022, 780, 24, 24, 48, 254, 6, 3, 1, 3, 3, 774, 508, 248),
             "4" to intArrayOf(12, 30, 30, 62, 126, 238, 238, 462, 1023, 1023, 1023, 30, 30, 30),
             "4" to intArrayOf(12, 28, 28, 60, 124, 100, 196, 452, 460, 479, 1023, 7, 14, 31),
             "5" to intArrayOf(1022, 1022, 1020, 768, 1020, 1022, 911, 3, 1, 1, 3, 775, 991, 510),
             "5" to intArrayOf(510, 510, 384, 384, 1016, 1020, 414, 7, 3, 3, 387, 967, 510, 252),
             "6" to intArrayOf(120, 254, 510, 384, 1016, 1020, 1022, 903, 899, 387, 391, 510, 252, 120),
             "6" to intArrayOf(48, 252, 510, 898, 768, 1022, 967, 899, 769, 769, 769, 967, 510, 252),
+            "6" to intArrayOf(120, 254, 386, 256, 376, 1020, 898, 769, 257, 257, 387, 387, 254, 60),
+            "6" to intArrayOf(120, 254, 390, 256, 888, 1020, 966, 771, 771, 771, 387, 391, 510, 252),
             "7" to intArrayOf(511, 1023, 1023, 903, 270, 14, 28, 28, 24, 56, 48, 48, 112, 96),
             "8" to intArrayOf(124, 254, 391, 387, 387, 254, 254, 511, 899, 899, 899, 511, 254, 124),
+            "8" to intArrayOf(120, 254, 510, 391, 391, 454, 510, 510, 455, 771, 771, 903, 510, 248),
             "9" to intArrayOf(120, 252, 462, 899, 771, 771, 771, 903, 511, 255, 3, 391, 510, 252),
+            "9" to intArrayOf(56, 252, 510, 902, 903, 899, 899, 975, 511, 255, 63, 7, 510, 252),
             "J" to intArrayOf(31, 63, 14, 14, 14, 14, 14, 14, 14, 782, 910, 908, 508, 248),
             "Q" to intArrayOf(124, 254, 510, 390, 390, 390, 390, 966, 998, 1022, 446, 479, 255, 127),
             "Q" to intArrayOf(248, 396, 388, 390, 262, 262, 390, 390, 966, 1014, 414, 414, 255, 121),
@@ -1237,6 +1244,7 @@ object LocalCardReader {
             "K" to intArrayOf(1007, 1007, 390, 398, 408, 440, 504, 504, 504, 460, 398, 390, 975, 975),
             "K" to intArrayOf(830, 828, 796, 824, 888, 1008, 1008, 992, 956, 828, 814, 798, 775, 775),
             "K" to intArrayOf(397, 975, 134, 132, 152, 176, 240, 240, 248, 140, 128, 134, 967, 975),
+            "K" to intArrayOf(495, 1023, 462, 460, 476, 504, 504, 504, 248, 220, 204, 206, 198, 495),
             "A" to intArrayOf(56, 56, 56, 124, 108, 108, 108, 102, 198, 254, 254, 195, 999, 999),
             "A" to intArrayOf(120, 120, 124, 252, 254, 478, 462, 454, 390, 391, 1023, 1023, 1023, 771),
             "A" to intArrayOf(112, 112, 120, 248, 248, 476, 460, 452, 390, 390, 1022, 1022, 1023, 775),
@@ -1362,7 +1370,8 @@ object LocalCardReader {
         val lr = density(0.55f, 0.82f, 0.55f, 1.0f)
         val urGap = density(0.22f, 0.36f, 0.70f, 1.0f)
         val llGap = density(0.64f, 0.78f, 0.0f, 0.30f)
-        val botLeft = density(0.74f, 0.98f, 0.0f, 0.42f)
+        val footL = density(0.85f, 1.00f, 0.0f, 0.36f)
+        val ulEdge = density(0.16f, 0.36f, 0.0f, 0.28f)
 
         // Score against canonical 10x14 bitmask templates
         val bestPerRank = HashMap<String, Float>(16)
@@ -1407,20 +1416,28 @@ object LocalCardReader {
             var structuralSure = false
             val resolved = when (topRank) {
                 "3", "5" -> {
-                    if (ul >= 0.48f && ur <= 0.25f) {
+                    if (topRank == "5" && l2 >= 0.65f && ll >= 0.32f && u2 <= 0.35f) {
+                        structuralSure = true; "6"
+                    } else if (ulEdge >= 0.42f && ur <= 0.30f && ul >= 0.35f) {
+                        structuralSure = true; "5"
+                    } else if (ulEdge <= 0.16f) {
+                        structuralSure = true; "3"
+                    } else if (ul >= 0.48f && ur <= 0.25f) {
                         structuralSure = true; "5"
                     } else if (ur >= 0.45f && ul <= 0.30f) {
                         structuralSure = true; "3"
                     } else topRank
                 }
                 "4", "Q", "A" -> {
-                    if (topRank == "4" && botLeft >= 0.24f && ll >= 0.28f && bot >= 0.34f) {
+                    if (topRank == "4" && footL >= 0.22f && ll >= 0.28f && bot >= 0.38f) {
                         if (u2 >= 0.42f && lr >= 0.34f) {
                             structuralSure = true; "Q"
                         } else if (top <= 0.30f && lr >= 0.42f) {
                             structuralSure = true; "A"
                         } else topRank
-                    } else if (topRank == "Q" && botLeft <= 0.16f && top <= 0.28f && bot <= 0.32f && ur <= 0.48f) {
+                    } else if (topRank == "Q" && footL <= 0.14f && top <= 0.28f && ur <= 0.48f) {
+                        structuralSure = true; "4"
+                    } else if (topRank == "A" && footL <= 0.14f && top <= 0.28f && l2 <= 0.48f) {
                         structuralSure = true; "4"
                     } else topRank
                 }
@@ -1455,8 +1472,8 @@ object LocalCardReader {
             ul <= 0.15f && u2 == 0f && m2 == 0f && l2 >= 0.40f -> "J"
             bot >= 0.65f && m2 <= 0.15f -> "2"
             top >= 0.55f && bot <= 0.28f && l2 <= 0.15f -> "7"
-            m2 >= 0.60f && u2 <= 0.45f && top <= 0.38f && botLeft <= 0.20f -> "4"
-            u2 >= 0.55f && m2 >= 0.55f && l2 >= 0.35f && ll >= 0.50f && botLeft >= 0.24f -> "Q"
+            m2 >= 0.60f && u2 <= 0.45f && top <= 0.38f && footL <= 0.16f -> "4"
+            u2 >= 0.55f && m2 >= 0.55f && l2 >= 0.35f && ll >= 0.50f && footL >= 0.22f -> "Q"
             l2 >= 0.50f && u2 >= 0.50f && urGap >= 0.36f && llGap >= 0.36f && m2 <= 0.38f -> "8"
             l2 >= 0.50f && u2 <= 0.36f && urGap <= 0.28f && ul >= 0.48f -> "6"
             u2 >= 0.50f && l2 <= 0.38f && llGap <= 0.28f && lr >= 0.48f -> "9"
@@ -1551,11 +1568,11 @@ object LocalCardReader {
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
-                val lum = (r * 30 + g * 59 + b * 11) / 100
-                if (lum >= 105) brightOrCard += 1
+                if (max(r, max(g, b)) >= 105) brightOrCard += 1
             }
             colWhiteSum[x] = wc
-            colActive[x] = (wc.toFloat() / totalRows >= 0.14f) && (brightOrCard.toFloat() / totalRows >= 0.52f)
+            val wcFrac = wc.toFloat() / totalRows
+            colActive[x] = wcFrac >= 0.26f || (wcFrac >= 0.14f && (brightOrCard.toFloat() / totalRows) >= 0.52f)
         }
 
         val rawRuns = mutableListOf<IntRange>()
@@ -1754,7 +1771,7 @@ object LocalCardReader {
             var rTop = -1
             var rBot = -1
             var emptyRows = 0
-            val minRankH = max(10, (stripH * 0.165f).toInt())
+            val minRankH = max(10, (stripH * 0.185f).toInt())
             var rankRed = 0
             var rankDark = 0
             var rankBlue = 0
@@ -1855,7 +1872,7 @@ object LocalCardReader {
             val scaledGlyph = Bitmap.createScaledBitmap(rawGlyph, tw, th, true)
             rawGlyph.recycle()
 
-            val isWideTen = gw >= (gh * 0.98f) && gh >= max(10, (stripH * 0.16f).toInt()) && gw >= max(14, (stripH * 0.23f).toInt())
+            val isWideTen = gw >= (gh * 0.90f) && gh >= max(10, (stripH * 0.16f).toInt()) && gw >= max(14, (stripH * 0.23f).toInt())
             val pixelMatch = if (isWideTen) {
                 PixelRankMatch("10", 1f, null, 0f)
             } else {
@@ -2455,9 +2472,10 @@ object LocalCardReader {
                 clubScore += 1.0f
             }
             if (topTip > 0.36f) clubScore += 1.0f
-            if (neckMin < lowerMid * 0.60f && upperPeak > 0.32f) {
+            val neckGate = pinch >= 0.03f || neckMin <= 0.48f
+            if (neckGate && neckMin < lowerMid * 0.60f && upperPeak > 0.32f) {
                 clubScore += 2.0f
-            } else if (neckMin < lowerMid * 0.68f && upperPeak > 0.34f) {
+            } else if (neckGate && neckMin < lowerMid * 0.68f && upperPeak > 0.34f) {
                 clubScore += 1.5f
             }
             if (lowerMultiRun) clubScore += 1.2f
