@@ -40,6 +40,9 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.text.InputFilter
 import android.text.InputType
+import android.text.SpannableStringBuilder
+import android.text.Spanned
+import android.text.style.ForegroundColorSpan
 import android.util.Base64
 import android.util.DisplayMetrics
 import android.view.Gravity
@@ -2496,6 +2499,7 @@ class ScreenScanService : Service() {
         const val ACTION_START = "START_SCAN"
         const val ACTION_STOP = "STOP_SCAN"
         const val ACTION_SCAN_NOW = "SCAN_NOW"
+        const val ACTION_TOGGLE_STRATEGY = "TOGGLE_STRATEGY"
         const val ACTION_STATUS_BROADCAST = "com.capsa.autoreader.STATUS"
 
         const val EXTRA_RESULT_CODE = "result_code"
@@ -2547,6 +2551,10 @@ class ScreenScanService : Service() {
     private var emptyScanStreak = 0
     @Volatile private var lastKnownScanSeq = -1
     @Volatile private var lastKnownResetSeq = -1
+    @Volatile private var lastKnownIndukSeq = -1
+    @Volatile private var lastKnownStrategyRev = ""
+    @Volatile private var currentKingSlot = ""
+    @Volatile private var latestStrategyJson: JSONObject? = null
     private val isScanning = AtomicBoolean(false)
     @Volatile private var isPausedByUser = false
 
@@ -2554,6 +2562,8 @@ class ScreenScanService : Service() {
     private var floatingCoinView: TextView? = null
     private var floatingCoinParams: WindowManager.LayoutParams? = null
     private var coinBgDrawable: GradientDrawable? = null
+    private var strategyPanelView: LinearLayout? = null
+    private var strategyPanelParams: WindowManager.LayoutParams? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
@@ -2579,6 +2589,20 @@ class ScreenScanService : Service() {
                 updateFloatingCoin(lastCardsCount)
                 if (!isScanning.get()) {
                     captureAndSendFrame(force = true, manualTap = true)
+                }
+                return START_STICKY
+            }
+            ACTION_TOGGLE_STRATEGY -> {
+                mainHandler.post {
+                    if (strategyPanelView != null) {
+                        removeStrategyPanelImmediate()
+                    } else {
+                        val cached = latestStrategyJson
+                        if (cached != null) {
+                            showStrategyPanel(cached)
+                        }
+                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true) }
+                    }
                 }
                 return START_STICKY
             }
@@ -2708,16 +2732,27 @@ class ScreenScanService : Service() {
                         MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                             mainHandler.removeCallbacks(longPressRunnable)
                             if (!moved && !longPressHandled && SystemClock.uptimeMillis() - downAt < 550L) {
-                                isPausedByUser = false
-                                roundLocked = false
-                                rotationLocked = false
-                                emptyScanStreak = 0
-                                prevThumb = null
-                                pendingRetryCards = null
-                                if (lastCardsCount < 13) {
-                                    coin.text = "${slot.uppercase()}\nSCAN"
+                                val hasReadyStrategy = roundLocked && lastCardsCount >= 13 &&
+                                    (latestStrategyJson != null || lastKnownIndukSeq > 0)
+                                if (hasReadyStrategy) {
+                                    if (strategyPanelView != null) {
+                                        removeStrategyPanelImmediate()
+                                    } else {
+                                        latestStrategyJson?.let { showStrategyPanel(it) }
+                                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true) }
+                                    }
+                                } else {
+                                    isPausedByUser = false
+                                    roundLocked = false
+                                    rotationLocked = false
+                                    emptyScanStreak = 0
+                                    prevThumb = null
+                                    pendingRetryCards = null
+                                    if (lastCardsCount < 13) {
+                                        coin.text = "${slot.uppercase()}\nSCAN"
+                                    }
+                                    captureAndSendFrame(force = true, manualTap = true)
                                 }
-                                captureAndSendFrame(force = true, manualTap = true)
                             }
                             true
                         }
@@ -2737,6 +2772,8 @@ class ScreenScanService : Service() {
     private fun updateFloatingCoin(cardCount: Int, pendingSync: Boolean = false) {
         val coin = floatingCoinView ?: return
         val bg = coinBgDrawable ?: return
+        val isKing = currentKingSlot.equals(slot, ignoreCase = true)
+        val hasInduk = latestStrategyJson?.optBoolean("hasInduk", false) == true
         val applyUi = {
             when {
                 isPausedByUser -> {
@@ -2748,6 +2785,16 @@ class ScreenScanService : Service() {
                     coin.text = "${slot.uppercase()}\n13..."
                     bg.setColor(Color.parseColor("#D97706"))
                     bg.setStroke(dp(2), Color.parseColor("#FDE68A"))
+                }
+                isKing && cardCount >= 13 -> {
+                    coin.text = "RAJA\n${slot.uppercase()}"
+                    bg.setColor(Color.parseColor("#B45309"))
+                    bg.setStroke(dp(2), Color.parseColor("#FDE047"))
+                }
+                hasInduk && cardCount >= 13 -> {
+                    coin.text = "${slot.uppercase()}\nSUSUN"
+                    bg.setColor(Color.parseColor("#047857"))
+                    bg.setStroke(dp(2), Color.parseColor("#6EE7B7"))
                 }
                 cardCount >= 13 -> {
                     coin.text = "${slot.uppercase()}\n13/13"
@@ -2787,6 +2834,494 @@ class ScreenScanService : Service() {
         }
     }
 
+    private fun removeStrategyPanelImmediate() {
+        val panel = strategyPanelView
+        val wm = windowManager
+        strategyPanelView = null
+        if (panel != null && wm != null) {
+            try {
+                wm.removeView(panel)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun cardArrayToList(arr: JSONArray?): List<String> {
+        if (arr == null) return emptyList()
+        val out = mutableListOf<String>()
+        for (i in 0 until arr.length()) {
+            val v = arr.optString(i).trim()
+            if (v.isNotEmpty()) out.add(v)
+        }
+        return out
+    }
+
+    private fun formatColoredCards(cards: List<String>): SpannableStringBuilder {
+        val ssb = SpannableStringBuilder()
+        cards.forEachIndexed { idx, raw ->
+            if (idx > 0) ssb.append(" ")
+            val token = raw.trim().uppercase()
+            val suit = token.lastOrNull() ?: ' '
+            val rank = if (token.length >= 2) token.dropLast(1) else token
+            val suitSym = when (suit) {
+                'S' -> "♠"
+                'H' -> "♥"
+                'D' -> "♦"
+                'C' -> "♣"
+                else -> suit.toString()
+            }
+            val display = rank + suitSym
+            val start = ssb.length
+            ssb.append(display)
+            val color = if (suit == 'H' || suit == 'D') {
+                Color.parseColor("#FB7185")
+            } else {
+                Color.parseColor("#F8FAFC")
+            }
+            ssb.setSpan(ForegroundColorSpan(color), start, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+        }
+        return ssb
+    }
+
+    private fun outcomeBadgeText(outcome: String): Pair<String, Int> = when (outcome.uppercase()) {
+        "WIN" -> "MENANG" to Color.parseColor("#34D399")
+        "DRAW" -> "SERI" to Color.parseColor("#FBBF24")
+        else -> "KALAH" to Color.parseColor("#FB7185")
+    }
+
+    private fun showStrategyPanel(data: JSONObject) {
+        if (!Settings.canDrawOverlays(this)) return
+        mainHandler.post {
+            try {
+                removeStrategyPanelImmediate()
+                val wm = (windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager).also {
+                    windowManager = it
+                }
+
+                val strat = data.optJSONObject("strategy")
+                val autoSusun = data.optJSONObject("autoSusun")
+                val kingSlot = strat?.optString("kingSlot", "").orEmpty()
+                val isKing = kingSlot.equals(slot, ignoreCase = true)
+                val kingReason = strat?.optString("kingReason", "").orEmpty()
+                val myPlayer = strat?.optJSONObject("players")?.optJSONObject(slot)
+                val indukObj = strat?.optJSONObject("induk")
+
+                val panelBg = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(14).toFloat()
+                    setColor(Color.parseColor("#EB0D1A15"))
+                    setStroke(dp(2), Color.parseColor(if (isKing) "#FACC15" else "#10B981"))
+                }
+
+                val container = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = panelBg
+                    setPadding(dp(11), dp(10), dp(11), dp(10))
+                    elevation = 18f
+                }
+
+                val header = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(2), dp(2), dp(2), dp(6))
+                }
+
+                val titleTv = TextView(this).apply {
+                    text = when {
+                        isKing -> "RAJA: KAMU (${slot.uppercase()})"
+                        kingSlot.isNotEmpty() -> "RAJA: ${kingSlot.uppercase()} · Kamu ${slot.uppercase()}"
+                        else -> "SUSUN OTOMATIS ${slot.uppercase()}"
+                    }
+                    setTextColor(Color.parseColor(if (isKing) "#FDE047" else "#6EE7B7"))
+                    textSize = 13f
+                    setTypeface(null, Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+                header.addView(titleTv)
+
+                val btnRefresh = TextView(this).apply {
+                    text = "Segarkan"
+                    setTextColor(Color.parseColor("#E2E8F0"))
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(8), dp(4), dp(8), dp(4))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(6).toFloat()
+                        setColor(Color.parseColor("#1E293B"))
+                    }
+                    setOnClickListener {
+                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true) }
+                    }
+                }
+                header.addView(btnRefresh)
+
+                val btnClose = TextView(this).apply {
+                    text = "✕"
+                    setTextColor(Color.WHITE)
+                    textSize = 13f
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(9), dp(3), dp(9), dp(3))
+                    val lp = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.marginStart = dp(6)
+                    layoutParams = lp
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(6).toFloat()
+                        setColor(Color.parseColor("#7F1D1D"))
+                    }
+                    setOnClickListener { removeStrategyPanelImmediate() }
+                }
+                header.addView(btnClose)
+                container.addView(header)
+
+                val dm = resources.displayMetrics
+                val maxScrollH = (dm.heightPixels * 0.54f).toInt().coerceAtLeast(dp(220))
+                val scroll = object : ScrollView(this) {
+                    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+                        val capped = MeasureSpec.makeMeasureSpec(maxScrollH, MeasureSpec.AT_MOST)
+                        super.onMeasure(widthMeasureSpec, capped)
+                    }
+                }
+                val body = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                }
+                scroll.addView(body)
+                container.addView(scroll)
+
+                fun addSectionCard(borderColor: String, bgColor: String): LinearLayout {
+                    val box = LinearLayout(this).apply {
+                        orientation = LinearLayout.VERTICAL
+                        setPadding(dp(8), dp(7), dp(8), dp(7))
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(10).toFloat()
+                            setColor(Color.parseColor(bgColor))
+                            setStroke(dp(1), Color.parseColor(borderColor))
+                        }
+                        val lp = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                        lp.bottomMargin = dp(7)
+                        layoutParams = lp
+                    }
+                    body.addView(box)
+                    return box
+                }
+
+                fun addRowLine(
+                    parent: LinearLayout,
+                    rowLabel: String,
+                    handName: String,
+                    cards: List<String>,
+                    outcome: String? = null
+                ) {
+                    val topLine = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                    }
+                    topLine.addView(TextView(this).apply {
+                        text = "$rowLabel: $handName"
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                        textSize = 11f
+                        setTypeface(null, Typeface.BOLD)
+                        layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    })
+                    if (outcome != null) {
+                        val (badge, col) = outcomeBadgeText(outcome)
+                        topLine.addView(TextView(this).apply {
+                            text = badge
+                            setTextColor(col)
+                            textSize = 10.5f
+                            setTypeface(null, Typeface.BOLD)
+                        })
+                    }
+                    parent.addView(topLine)
+
+                    val cardsTv = TextView(this).apply {
+                        text = formatColoredCards(cards)
+                        textSize = 13.5f
+                        setTypeface(Typeface.MONOSPACE, Typeface.BOLD)
+                        val lp = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                        lp.bottomMargin = dp(4)
+                        layoutParams = lp
+                    }
+                    parent.addView(cardsTv)
+                }
+
+                if (strat != null) {
+                    if (kingReason.isNotEmpty()) {
+                        val banner = addSectionCard(
+                            if (isKing) "#FACC15" else "#334155",
+                            if (isKing) "#3B2F0B" else "#13201B"
+                        )
+                        banner.addView(TextView(this).apply {
+                            text = kingReason
+                            setTextColor(Color.parseColor(if (isKing) "#FEF08A" else "#E2E8F0"))
+                            textSize = 11.5f
+                            setTypeface(null, Typeface.BOLD)
+                        })
+                    }
+
+                    if (myPlayer != null) {
+                        val myBox = addSectionCard("#10B981", "#0F241D")
+                        myBox.addView(TextView(this).apply {
+                            val sp = myPlayer.optString("specialHand", "")
+                            val sum = myPlayer.optString("summary", "")
+                            text = "SUSUNAN ${slot.uppercase()} (LAWAN INDUK)" +
+                                (if (sp.isNotEmpty()) " · $sp" else "") +
+                                (if (sum.isNotEmpty()) "\n$sum" else "")
+                            setTextColor(Color.parseColor("#6EE7B7"))
+                            textSize = 11.5f
+                            setTypeface(null, Typeface.BOLD)
+                            val lp = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            )
+                            lp.bottomMargin = dp(5)
+                            layoutParams = lp
+                        })
+                        val eb = myPlayer.optJSONObject("eb")?.optString("name", "-") ?: "-"
+                        val em = myPlayer.optJSONObject("em")?.optString("name", "-") ?: "-"
+                        val et = myPlayer.optJSONObject("et")?.optString("name", "-") ?: "-"
+                        addRowLine(myBox, "BAWAH (5)", eb, cardArrayToList(myPlayer.optJSONArray("bottom")), myPlayer.optString("bottomOutcome", ""))
+                        addRowLine(myBox, "TENGAH (5)", em, cardArrayToList(myPlayer.optJSONArray("middle")), myPlayer.optString("middleOutcome", ""))
+                        addRowLine(myBox, "ATAS (3)", et, cardArrayToList(myPlayer.optJSONArray("top")), myPlayer.optString("topOutcome", ""))
+                    } else {
+                        val waitBox = addSectionCard("#D97706", "#23190B")
+                        waitBox.addView(TextView(this).apply {
+                            text = "Kartu ${slot.uppercase()} belum genap 13/13 (baru $lastCardsCount/13). Scan dulu supaya susunan otomatis lawan Induk keluar."
+                            setTextColor(Color.parseColor("#FDE68A"))
+                            textSize = 11.5f
+                        })
+                    }
+
+                    if (indukObj != null) {
+                        val indukBox = addSectionCard("#F59E0B", "#1F1A10")
+                        val isIndukValid = indukObj.optBoolean("valid", true)
+                        val foulText = indukObj.optString("foulReason", "")
+                        indukBox.addView(TextView(this).apply {
+                            text = if (isIndukValid) {
+                                "KARTU INDUK (SUDAH DISUSUN)"
+                            } else {
+                                "KARTU INDUK (FOUL: $foulText)"
+                            }
+                            setTextColor(Color.parseColor(if (isIndukValid) "#FCD34D" else "#FB7185"))
+                            textSize = 11.5f
+                            setTypeface(null, Typeface.BOLD)
+                            val lp = LinearLayout.LayoutParams(
+                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                ViewGroup.LayoutParams.WRAP_CONTENT
+                            )
+                            lp.bottomMargin = dp(5)
+                            layoutParams = lp
+                        })
+                        val ieb = indukObj.optJSONObject("eb")?.optString("name", "-") ?: "-"
+                        val iem = indukObj.optJSONObject("em")?.optString("name", "-") ?: "-"
+                        val iet = indukObj.optJSONObject("et")?.optString("name", "-") ?: "-"
+                        addRowLine(indukBox, "BAWAH (5)", ieb, cardArrayToList(indukObj.optJSONArray("bottom")))
+                        addRowLine(indukBox, "TENGAH (5)", iem, cardArrayToList(indukObj.optJSONArray("middle")))
+                        addRowLine(indukBox, "ATAS (3)", iet, cardArrayToList(indukObj.optJSONArray("top")))
+                    }
+
+                    val rankArr = strat.optJSONArray("ranking")
+                    val playersMap = strat.optJSONObject("players")
+                    if (rankArr != null && rankArr.length() > 0 && playersMap != null) {
+                        val parts = mutableListOf<String>()
+                        for (i in 0 until rankArr.length()) {
+                            val sKey = rankArr.optString(i)
+                            val pObj = playersMap.optJSONObject(sKey)
+                            if (pObj != null) {
+                                val pts = pObj.optInt("netPoints", 0)
+                                val wins = pObj.optInt("wins", 0)
+                                val ptsStr = if (pts >= 0) "+$pts" else "$pts"
+                                val crown = if (sKey == kingSlot) "RAJA " else ""
+                                parts.add("#${i + 1} $crown${sKey.uppercase()} (${wins}/3 · $ptsStr)")
+                            }
+                        }
+                        if (parts.isNotEmpty()) {
+                            val rankBox = addSectionCard("#334155", "#0F172A")
+                            rankBox.addView(TextView(this).apply {
+                                text = parts.joinToString("  |  ")
+                                setTextColor(Color.parseColor("#CBD5E1"))
+                                textSize = 10.5f
+                                setTypeface(null, Typeface.BOLD)
+                            })
+                        }
+                    }
+                } else if (autoSusun != null) {
+                    val autoBox = addSectionCard("#0284C7", "#0C1E2C")
+                    autoBox.addView(TextView(this).apply {
+                        text = "SUSUN OTOMATIS ${slot.uppercase()} (Menunggu susunan Induk)"
+                        setTextColor(Color.parseColor("#7DD3FC"))
+                        textSize = 11.5f
+                        setTypeface(null, Typeface.BOLD)
+                        val lp = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                        lp.bottomMargin = dp(5)
+                        layoutParams = lp
+                    })
+                    val aeb = autoSusun.optJSONObject("eb")?.optString("name", "-") ?: "-"
+                    val aem = autoSusun.optJSONObject("em")?.optString("name", "-") ?: "-"
+                    val aet = autoSusun.optJSONObject("et")?.optString("name", "-") ?: "-"
+                    addRowLine(autoBox, "BAWAH (5)", aeb, cardArrayToList(autoSusun.optJSONArray("bottom")))
+                    addRowLine(autoBox, "TENGAH (5)", aem, cardArrayToList(autoSusun.optJSONArray("middle")))
+                    addRowLine(autoBox, "ATAS (3)", aet, cardArrayToList(autoSusun.optJSONArray("top")))
+                } else {
+                    val emptyBox = addSectionCard("#475569", "#131F1B")
+                    emptyBox.addView(TextView(this).apply {
+                        text = "Belum ada susunan dari Induk dan kartu ${slot.uppercase()} baru $lastCardsCount/13. Scan 13 kartu dulu atau susun kartu sisa di HP Induk."
+                        setTextColor(Color.parseColor("#CBD5E1"))
+                        textSize = 11.5f
+                    })
+                }
+
+                val footer = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.END
+                    setPadding(0, dp(2), 0, 0)
+                }
+                val btnRescan = TextView(this).apply {
+                    text = "Scan Ulang 13"
+                    setTextColor(Color.parseColor("#0B1310"))
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(10), dp(6), dp(10), dp(6))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(8).toFloat()
+                        setColor(Color.parseColor("#F59E0B"))
+                    }
+                    setOnClickListener {
+                        removeStrategyPanelImmediate()
+                        isPausedByUser = false
+                        roundLocked = false
+                        rotationLocked = false
+                        emptyScanStreak = 0
+                        prevThumb = null
+                        pendingRetryCards = null
+                        captureAndSendFrame(force = true, manualTap = true)
+                    }
+                }
+                footer.addView(btnRescan)
+
+                val btnHide = TextView(this).apply {
+                    text = "Tutup"
+                    setTextColor(Color.WHITE)
+                    textSize = 11.5f
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(12), dp(6), dp(12), dp(6))
+                    val lp = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    )
+                    lp.marginStart = dp(8)
+                    layoutParams = lp
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(8).toFloat()
+                        setColor(Color.parseColor("#334155"))
+                    }
+                    setOnClickListener { removeStrategyPanelImmediate() }
+                }
+                footer.addView(btnHide)
+                container.addView(footer)
+
+                val panelW = minOf(dp(344), dm.widthPixels - dp(16))
+                val existingParams = strategyPanelParams
+                val params = WindowManager.LayoutParams(
+                    panelW,
+                    WindowManager.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = existingParams?.x ?: dp(8)
+                    y = existingParams?.y ?: dp(70)
+                }
+
+                var startX = 0
+                var startY = 0
+                var touchX = 0f
+                var touchY = 0f
+                header.setOnTouchListener { _, event ->
+                    when (event.action) {
+                        MotionEvent.ACTION_DOWN -> {
+                            startX = params.x
+                            startY = params.y
+                            touchX = event.rawX
+                            touchY = event.rawY
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            params.x = startX + (event.rawX - touchX).toInt()
+                            params.y = startY + (event.rawY - touchY).toInt()
+                            try {
+                                wm.updateViewLayout(container, params)
+                            } catch (_: Exception) {
+                            }
+                            true
+                        }
+                        else -> false
+                    }
+                }
+
+                wm.addView(container, params)
+                strategyPanelView = container
+                strategyPanelParams = params
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun fetchAndShowStrategy(openPanel: Boolean, onlyIfInduk: Boolean = false) {
+        try {
+            val conn = (URL("$baseUrl/api/room/$roomCode/strategy?slot=$slot").openConnection() as HttpURLConnection).apply {
+                requestMethod = "GET"
+                val cookie = CookieManager.getInstance().getCookie(baseUrl)
+                if (!cookie.isNullOrBlank()) {
+                    setRequestProperty("Cookie", cookie)
+                }
+                instanceFollowRedirects = false
+                connectTimeout = 4500
+                readTimeout = 4500
+            }
+            val code = conn.responseCode
+            if (code in 200..299) {
+                val txt = conn.inputStream.bufferedReader().use { it.readText() }
+                val obj = JSONObject(txt)
+                val hasInduk = obj.optBoolean("hasInduk", false)
+                val strat = obj.optJSONObject("strategy")
+                val king = strat?.optString("kingSlot", "").orEmpty()
+                currentKingSlot = king
+                latestStrategyJson = obj
+                updateFloatingCoin(lastCardsCount)
+                if (hasInduk && king.isNotEmpty()) {
+                    mainHandler.post {
+                        val msg = if (king.equals(slot, ignoreCase = true)) {
+                            "KAMU JADI RAJA (${slot.uppercase()})! Lihat panel susunan."
+                        } else {
+                            "Induk disusun · RAJA: ${king.uppercase()}"
+                        }
+                        updateStatus(msg)
+                    }
+                } else if (!hasInduk && onlyIfInduk) {
+                    mainHandler.post { removeStrategyPanelImmediate() }
+                }
+                if (openPanel && (!onlyIfInduk || hasInduk)) {
+                    showStrategyPanel(obj)
+                }
+            }
+            conn.disconnect()
+        } catch (_: Exception) {
+        }
+    }
+
     private fun startForegroundWithNotif(contentText: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = getSystemService(NotificationManager::class.java)
@@ -2811,6 +3346,11 @@ class ScreenScanService : Service() {
             Intent(this, ScreenScanService::class.java).apply { action = ACTION_SCAN_NOW },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val toggleStrategyIntent = PendingIntent.getService(
+            this, 3,
+            Intent(this, ScreenScanService::class.java).apply { action = ACTION_TOGGLE_STRATEGY },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val stopIntent = PendingIntent.getService(
             this, 2,
             Intent(this, ScreenScanService::class.java).apply { action = ACTION_STOP },
@@ -2823,6 +3363,7 @@ class ScreenScanService : Service() {
             .setContentText(text)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_search, "Scan Sekarang", scanNowIntent)
+            .addAction(android.R.drawable.ic_menu_view, "Susun & Raja", toggleStrategyIntent)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "Stop", stopIntent)
             .build()
     }
@@ -2922,6 +3463,8 @@ class ScreenScanService : Service() {
         triggerPollingActive = true
         lastKnownScanSeq = -1
         lastKnownResetSeq = -1
+        lastKnownIndukSeq = -1
+        lastKnownStrategyRev = ""
         triggerExecutor.execute {
             while (triggerPollingActive && !Thread.currentThread().isInterrupted) {
                 try {
@@ -2941,10 +3484,16 @@ class ScreenScanService : Service() {
                         val obj = JSONObject(txt)
                         val sSeq = obj.optInt("scanSeq", 0)
                         val rSeq = obj.optInt("resetSeq", 0)
+                        val iSeq = obj.optInt("indukSeq", 0)
+                        val sRev = obj.optString("strategyRev", "")
                         if (lastKnownResetSeq == -1) {
                             lastKnownResetSeq = rSeq
                         } else if (rSeq != lastKnownResetSeq) {
                             lastKnownResetSeq = rSeq
+                            lastKnownIndukSeq = iSeq
+                            lastKnownStrategyRev = sRev
+                            currentKingSlot = ""
+                            latestStrategyJson = null
                             roundGeneration.incrementAndGet()
                             roundLocked = false
                             rotationLocked = false
@@ -2957,8 +3506,27 @@ class ScreenScanService : Service() {
                             prevThumb = null
                             updateFloatingCoin(0)
                             mainHandler.post {
+                                removeStrategyPanelImmediate()
                                 updateStatus("Meja di-reset, siap ronde baru ($slot)")
                             }
+                        }
+                        if (lastKnownIndukSeq == -1) {
+                            lastKnownIndukSeq = iSeq
+                            lastKnownStrategyRev = sRev
+                            if (iSeq > 0) {
+                                fetchAndShowStrategy(openPanel = lastCardsCount >= 13, onlyIfInduk = true)
+                            }
+                        } else if (iSeq > 0 && (iSeq != lastKnownIndukSeq || (lastCardsCount >= 13 && sRev.isNotEmpty() && sRev != lastKnownStrategyRev))) {
+                            lastKnownIndukSeq = iSeq
+                            lastKnownStrategyRev = sRev
+                            fetchAndShowStrategy(openPanel = true, onlyIfInduk = true)
+                        } else if (iSeq == 0 && lastKnownIndukSeq > 0) {
+                            lastKnownIndukSeq = 0
+                            lastKnownStrategyRev = sRev
+                            currentKingSlot = ""
+                            latestStrategyJson = null
+                            updateFloatingCoin(lastCardsCount)
+                            mainHandler.post { removeStrategyPanelImmediate() }
                         }
                         if (lastKnownScanSeq == -1) {
                             lastKnownScanSeq = sSeq
@@ -3419,9 +3987,14 @@ class ScreenScanService : Service() {
         roundGeneration.incrementAndGet()
         pendingRetryCards = null
         lastSyncedFullCards = emptyList()
+        currentKingSlot = ""
+        latestStrategyJson = null
         pollRunnable?.let { mainHandler.removeCallbacks(it) }
         pollRunnable = null
-        mainHandler.post { removeFloatingCoinImmediate() }
+        mainHandler.post {
+            removeFloatingCoinImmediate()
+            removeStrategyPanelImmediate()
+        }
         synchronized(captureLock) {
             cachedScreenBmp?.recycle()
             cachedScreenBmp = null
