@@ -855,10 +855,7 @@ object LocalCardReader {
         } finally {
             if (firstBmp !== src) firstBmp.recycle()
         }
-        if (firstRes.size >= 13 || (!allowFallbackRotations && firstRes.size >= 9)) {
-            return firstRes to preferredDeg
-        }
-        if (!allowFallbackRotations) {
+        if (firstRes.size >= 9 || !allowFallbackRotations) {
             return firstRes to preferredDeg
         }
         var bestList = firstRes
@@ -875,7 +872,7 @@ object LocalCardReader {
                 bestList = res
                 bestDeg = deg
             }
-            if (bestList.size >= 13) break
+            if (bestList.size >= 9) break
         }
         return bestList to bestDeg
     }
@@ -1567,31 +1564,22 @@ object LocalCardReader {
         val stripPixels = IntArray(sw * stripH)
         src.getPixels(stripPixels, 0, sw, 0, stripY0, sw, stripH)
 
-        // 2. Segment individual card slices horizontally (uses top+bottom white margins so J/Q/K portraits never fool splits)
+        // 2. Segment individual card slices horizontally (fast array scan)
         val colActive = BooleanArray(sw)
         val colWhiteSum = IntArray(sw)
-        val colMarginWhite = IntArray(sw)
         val totalRows = stripH.coerceAtLeast(1)
-        val topBandEnd = max(4, (stripH * 0.20f).toInt())
-        val botBandStart = (stripH * 0.80f).toInt().coerceAtMost(stripH - 1)
         for (x in 0 until sw) {
             var wc = 0
-            var mwc = 0
             var brightOrCard = 0
             for (ry in 0 until stripH) {
                 val p = stripPixels[ry * sw + x]
-                val isW = isPureCardFaceWhite(p)
-                if (isW) {
-                    wc += 1
-                    if (ry <= topBandEnd || ry >= botBandStart) mwc += 1
-                }
+                if (isPureCardFaceWhite(p)) wc += 1
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
                 if (max(r, max(g, b)) >= 105) brightOrCard += 1
             }
             colWhiteSum[x] = wc
-            colMarginWhite[x] = mwc
             val wcFrac = wc.toFloat() / totalRows
             colActive[x] = wcFrac >= 0.24f || (wcFrac >= 0.13f && (brightOrCard.toFloat() / totalRows) >= 0.50f)
         }
@@ -1627,7 +1615,7 @@ object LocalCardReader {
         val estCardW = if (singleWidths.size >= 3) {
             singleWidths[singleWidths.size / 2].toFloat().coerceAtLeast(stripH * 0.50f)
         } else {
-            stripH * 0.68f
+            stripH * 0.52f
         }
         val singleCardMaxW = max((estCardW * 1.38f).toInt(), (stripH * 1.12f).toInt())
         val cardSlices = mutableListOf<IntRange>()
@@ -1636,7 +1624,7 @@ object LocalCardReader {
             if (rw <= singleCardMaxW) {
                 cardSlices.add(run)
             } else {
-                // Split wide merged block snapping to dark gap in top+bottom margins (avoids slicing inside J/Q/K portraits)
+                // Split wide merged block snapping to darkest vertical gap between adjacent cards
                 val estCount = (rw.toFloat() / estCardW).roundToInt().coerceIn(2, 13)
                 val stepF = rw.toFloat() / estCount
                 var prevEdge = run.first
@@ -1644,11 +1632,10 @@ object LocalCardReader {
                     val ideal = (run.first + i * stepF).toInt()
                     val searchR = max(4, (stepF * 0.22f).toInt())
                     var bestX = ideal
-                    var bestScore = Int.MAX_VALUE
+                    var bestWhite = Int.MAX_VALUE
                     for (sx in (ideal - searchR).coerceAtLeast(prevEdge + 8)..(ideal + searchR).coerceAtMost(run.last - 8)) {
-                        val score = colMarginWhite[sx] * 8 + colWhiteSum[sx]
-                        if (score < bestScore) {
-                            bestScore = score
+                        if (colWhiteSum[sx] < bestWhite) {
+                            bestWhite = colWhiteSum[sx]
                             bestX = sx
                         }
                     }
@@ -1683,7 +1670,7 @@ object LocalCardReader {
                 }
             }
 
-            val inset = max(1, (stripH * 0.016f).toInt())
+            val inset = max(2, (stripH * 0.032f).toInt())
             val cornerW = min((cw * 0.86f).toInt(), (stripH * 0.36f).toInt()).coerceAtLeast(10)
             val cornerX0 = (slice.first + inset).coerceAtMost(sw - 1)
             val cornerX1 = (slice.first + cornerW).coerceAtMost(min(slice.last, sw - 1))
@@ -1694,10 +1681,9 @@ object LocalCardReader {
                 continue
             }
 
-            // Measure local neutral card face brightness + warm glare bias
+            // Measure local neutral card face brightness so phone brightness/dimmer never fades strokes
             val whiteLums = IntArray((ry1 - ry0 + 1) * (cornerX1 - cornerX0 + 1))
             var whiteLumCount = 0
-            var warmRgSum = 0L
             for (ry in ry0..ry1) {
                 val off = ry * sw
                 for (x in cornerX0..cornerX1) {
@@ -1710,7 +1696,6 @@ object LocalCardReader {
                     val lum = (r * 30 + g * 59 + b * 11) / 100
                     if (maxC - minC < 45 && lum >= 150) {
                         whiteLums[whiteLumCount++] = lum
-                        warmRgSum += (r - g).toLong()
                     }
                 }
             }
@@ -1720,11 +1705,7 @@ object LocalCardReader {
             } else {
                 228
             }
-            val warmBiasRG = if (whiteLumCount >= 8) {
-                (warmRgSum / whiteLumCount).toInt().coerceIn(0, 16)
-            } else {
-                0
-            }
+            val warmBiasRG = 0
 
             // Detect dominant ink color strictly in pure top-left rank zone (before portrait frame/crown)
             val fx1 = (slice.first + max(10, (stripH * 0.21f).toInt())).coerceAtMost(cornerX1)
@@ -2133,31 +2114,34 @@ object LocalCardReader {
         var finalList = finalBySlot.filterNotNull()
         if (finalList.size in 9 until maxCards && cardSlices.isNotEmpty()) {
             // 7. Strict white-strip-only ML Kit rescue pass when 1-4 cards were missed (excludes username/table completely)
-            val cropX0 = (cardSlices.first().first - 6).coerceAtLeast(0)
-            val cropX1 = (cardSlices.last().last + 6).coerceAtMost(sw - 1)
-            val cwCrop = cropX1 - cropX0 + 1
-            if (cwCrop >= 180 && stripH >= 32) {
-                val stripBmp = Bitmap.createBitmap(src, cropX0, stripY0, cwCrop, stripH)
-                val zoomScale = min(2.2f, 2200f / cwCrop.toFloat()).coerceAtLeast(1.4f)
-                val zw = (cwCrop * zoomScale).toInt().coerceAtLeast(cwCrop)
-                val zh = (stripH * zoomScale).toInt().coerceAtLeast(stripH)
-                val zoomedStrip = Bitmap.createScaledBitmap(stripBmp, zw, zh, true)
-                stripBmp.recycle()
-                val rescueList = try {
-                    scanBitmapDirect(zoomedStrip, "auto", maxCards)
-                } finally {
-                    zoomedStrip.recycle()
-                }
-                if (rescueList.isNotEmpty()) {
-                    val merged = LinkedHashSet(finalList)
-                    for (cand in rescueList) {
-                        if (merged.size >= maxCards) break
-                        if (!merged.contains(cand) && !blockedCodes.contains(cand)) {
-                            merged.add(cand)
-                        }
+            try {
+                val cropX0 = (cardSlices.first().first - 6).coerceAtLeast(0)
+                val cropX1 = (cardSlices.last().last + 6).coerceAtMost(sw - 1)
+                val cwCrop = cropX1 - cropX0 + 1
+                if (cwCrop >= 180 && stripH >= 32) {
+                    val stripBmp = Bitmap.createBitmap(src, cropX0, stripY0, cwCrop, stripH)
+                    val zoomScale = min(2.2f, 2200f / cwCrop.toFloat()).coerceAtLeast(1.4f)
+                    val zw = (cwCrop * zoomScale).toInt().coerceAtLeast(cwCrop)
+                    val zh = (stripH * zoomScale).toInt().coerceAtLeast(stripH)
+                    val zoomedStrip = Bitmap.createScaledBitmap(stripBmp, zw, zh, true)
+                    stripBmp.recycle()
+                    val rescueList = try {
+                        scanBitmapDirect(zoomedStrip, "auto", maxCards)
+                    } finally {
+                        zoomedStrip.recycle()
                     }
-                    finalList = merged.toList()
+                    if (rescueList.isNotEmpty()) {
+                        val merged = LinkedHashSet(finalList)
+                        for (cand in rescueList) {
+                            if (merged.size >= maxCards) break
+                            if (!merged.contains(cand) && !blockedCodes.contains(cand)) {
+                                merged.add(cand)
+                            }
+                        }
+                        finalList = merged.toList()
+                    }
                 }
+            } catch (_: Throwable) {
             }
         }
 
@@ -3601,7 +3585,7 @@ class ScreenScanService : Service() {
                                 removeStrategyPanelImmediate()
                                 updateStatus("Meja di-reset, siap ronde baru ($slot)")
                             }
-                        } else if (roundLocked && pendingRetryCards == null && serverSlotCount in 1..12) {
+                        } else if (roundLocked && pendingRetryCards == null && serverSlotCount in 1..12 && System.currentTimeMillis() - lastScanAt >= 2000L) {
                             // Server stripped a duplicate or lost a card; unlock automatically so phone re-scans to 13/13
                             roundLocked = false
                             lastSentSignature = ""
@@ -3687,7 +3671,7 @@ class ScreenScanService : Service() {
                         }
                     }
                 }
-            } catch (err: Exception) {
+            } catch (err: Throwable) {
                 if (retryGen == roundGeneration.get()) {
                     updateFloatingCoin(retryCards.size, pendingSync = true)
                     mainHandler.post {
@@ -4010,7 +3994,7 @@ class ScreenScanService : Service() {
                         }
                     }
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
                 mainHandler.post {
                     updateStatus("Error: ${e.message ?: "Gagal koneksi"}")
                 }
