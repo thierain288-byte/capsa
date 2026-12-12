@@ -846,15 +846,19 @@ object LocalCardReader {
         maxCards: Int,
         preferredDeg: Int,
         allowFallbackRotations: Boolean = true,
-        stripOnly: Boolean = true
+        stripOnly: Boolean = true,
+        blockedCodes: Set<String> = emptySet()
     ): Pair<List<String>, Int> {
         val firstBmp = rotateBitmap(src, preferredDeg)
         val firstRes = try {
-            scanSingleOrientation(firstBmp, platform, maxCards, skipTopBanner = true, stripOnly = stripOnly)
+            scanSingleOrientation(firstBmp, platform, maxCards, skipTopBanner = true, stripOnly = stripOnly, blockedCodes = blockedCodes)
         } finally {
             if (firstBmp !== src) firstBmp.recycle()
         }
-        if (firstRes.size >= 9 || !allowFallbackRotations) {
+        if (firstRes.size >= 13 || (!allowFallbackRotations && firstRes.size >= 9)) {
+            return firstRes to preferredDeg
+        }
+        if (!allowFallbackRotations) {
             return firstRes to preferredDeg
         }
         var bestList = firstRes
@@ -863,7 +867,7 @@ object LocalCardReader {
             if (deg == preferredDeg) continue
             val rotated = rotateBitmap(src, deg)
             val res = try {
-                scanSingleOrientation(rotated, platform, maxCards, skipTopBanner = true, stripOnly = stripOnly)
+                scanSingleOrientation(rotated, platform, maxCards, skipTopBanner = true, stripOnly = stripOnly, blockedCodes = blockedCodes)
             } finally {
                 if (rotated !== src) rotated.recycle()
             }
@@ -871,7 +875,7 @@ object LocalCardReader {
                 bestList = res
                 bestDeg = deg
             }
-            if (bestList.size >= 9) break
+            if (bestList.size >= 13) break
         }
         return bestList to bestDeg
     }
@@ -985,29 +989,29 @@ object LocalCardReader {
         return 0
     }
 
-    private fun classifyCornerInkPixel(p: Int, forcedInk: Int, cardWhiteLum: Int): Int {
+    private fun classifyCornerInkPixel(p: Int, forcedInk: Int, cardWhiteLum: Int, warmBiasRG: Int = 0): Int {
         val r = (p shr 16) and 0xFF
         val g = (p shr 8) and 0xFF
         val b = p and 0xFF
         val lum = (r * 30 + g * 59 + b * 11) / 100
-        val rg = r - g
-        val rb = r - b
+        val rg = r - g - warmBiasRG
+        val rb = r - b - warmBiasRG
         val minGb = min(g, b)
         val darkCut = (cardWhiteLum * 0.78f).toInt().coerceIn(135, 184)
         if (forcedInk == 1) {
-            return if (r > 60 && rg >= 16 && (r - minGb) >= 20 && (rg * 100 >= rb * 58) && minGb < cardWhiteLum - 16) 1 else 0
+            return if (r > 60 && rg >= 15 && (r - minGb - warmBiasRG) >= 18 && (rg * 100 >= rb * 55) && minGb < cardWhiteLum - 16) 1 else 0
         }
         if (forcedInk == 3) {
             return if (b - r >= 22 && b - g >= 10 && lum < cardWhiteLum - 20) 3 else 0
         }
         if (forcedInk == 2) {
-            if (lum < darkCut && rb < 32) return 2
+            if (lum < darkCut && rb < 34) return 2
             if (g - r >= 16 && g - b >= 10 && lum < cardWhiteLum - 20) return 2
             return 0
         }
-        if (r > 60 && rg >= 22 && (r - minGb) >= 24 && (rg * 100 >= rb * 60) && minGb < cardWhiteLum - 18) return 1
+        if (r > 60 && rg >= 22 && (r - minGb - warmBiasRG) >= 24 && (rg * 100 >= rb * 60) && minGb < cardWhiteLum - 18) return 1
         if (b - r >= 24 && b - g >= 12 && lum < cardWhiteLum - 20) return 3
-        if (lum < darkCut && rb < 32) return 2
+        if (lum < darkCut && rb < 34) return 2
         if (g - r >= 16 && g - b >= 10 && lum < cardWhiteLum - 20) return 2
         return 0
     }
@@ -1137,10 +1141,11 @@ object LocalCardReader {
         platform: String,
         maxCards: Int,
         skipTopBanner: Boolean,
-        stripOnly: Boolean = false
+        stripOnly: Boolean = false,
+        blockedCodes: Set<String> = emptySet()
     ): List<String> {
         if (maxCards <= 13 && src.width > src.height) {
-            val fastStrip = scanHorizontalCardStrip(src, maxCards)
+            val fastStrip = scanHorizontalCardStrip(src, maxCards, blockedCodes)
             if (fastStrip.size >= 9) {
                 return fastStrip
             }
@@ -1489,7 +1494,11 @@ object LocalCardReader {
         return PixelRankMatch(topo, if (topo != null) 0.68f else 0f, topRank, topScore)
     }
 
-    private fun scanHorizontalCardStrip(src: Bitmap, maxCards: Int): List<String> {
+    private fun scanHorizontalCardStrip(
+        src: Bitmap,
+        maxCards: Int,
+        blockedCodes: Set<String> = emptySet()
+    ): List<String> {
         val sw = src.width
         val sh = src.height
         if (sw < 320 || sh < 200) return emptyList()
@@ -1558,24 +1567,33 @@ object LocalCardReader {
         val stripPixels = IntArray(sw * stripH)
         src.getPixels(stripPixels, 0, sw, 0, stripY0, sw, stripH)
 
-        // 2. Segment individual card slices horizontally (handles J/Q/K colorful portraits + dark gaps)
+        // 2. Segment individual card slices horizontally (uses top+bottom white margins so J/Q/K portraits never fool splits)
         val colActive = BooleanArray(sw)
         val colWhiteSum = IntArray(sw)
+        val colMarginWhite = IntArray(sw)
         val totalRows = stripH.coerceAtLeast(1)
+        val topBandEnd = max(4, (stripH * 0.20f).toInt())
+        val botBandStart = (stripH * 0.80f).toInt().coerceAtMost(stripH - 1)
         for (x in 0 until sw) {
             var wc = 0
+            var mwc = 0
             var brightOrCard = 0
             for (ry in 0 until stripH) {
                 val p = stripPixels[ry * sw + x]
-                if (isPureCardFaceWhite(p)) wc += 1
+                val isW = isPureCardFaceWhite(p)
+                if (isW) {
+                    wc += 1
+                    if (ry <= topBandEnd || ry >= botBandStart) mwc += 1
+                }
                 val r = (p shr 16) and 0xFF
                 val g = (p shr 8) and 0xFF
                 val b = p and 0xFF
                 if (max(r, max(g, b)) >= 105) brightOrCard += 1
             }
             colWhiteSum[x] = wc
+            colMarginWhite[x] = mwc
             val wcFrac = wc.toFloat() / totalRows
-            colActive[x] = wcFrac >= 0.26f || (wcFrac >= 0.14f && (brightOrCard.toFloat() / totalRows) >= 0.52f)
+            colActive[x] = wcFrac >= 0.24f || (wcFrac >= 0.13f && (brightOrCard.toFloat() / totalRows) >= 0.50f)
         }
 
         val rawRuns = mutableListOf<IntRange>()
@@ -1605,20 +1623,20 @@ object LocalCardReader {
 
         if (rawRuns.isEmpty()) return emptyList()
 
-        val singleWidths = rawRuns.map { it.last - it.first + 1 }.filter { it <= (stripH * 0.96f).toInt() }.sorted()
+        val singleWidths = rawRuns.map { it.last - it.first + 1 }.filter { it in (stripH * 0.42f).toInt()..(stripH * 0.96f).toInt() }.sorted()
         val estCardW = if (singleWidths.size >= 3) {
-            singleWidths[singleWidths.size / 2].toFloat().coerceAtLeast(stripH * 0.48f)
+            singleWidths[singleWidths.size / 2].toFloat().coerceAtLeast(stripH * 0.50f)
         } else {
-            stripH * 0.52f
+            stripH * 0.68f
         }
-        val singleCardMaxW = (stripH * 1.15f).toInt()
+        val singleCardMaxW = max((estCardW * 1.38f).toInt(), (stripH * 1.12f).toInt())
         val cardSlices = mutableListOf<IntRange>()
         for (run in rawRuns) {
             val rw = run.last - run.first + 1
             if (rw <= singleCardMaxW) {
                 cardSlices.add(run)
             } else {
-                // Split wide merged block snapping to dark border columns using detected card width
+                // Split wide merged block snapping to dark gap in top+bottom margins (avoids slicing inside J/Q/K portraits)
                 val estCount = (rw.toFloat() / estCardW).roundToInt().coerceIn(2, 13)
                 val stepF = rw.toFloat() / estCount
                 var prevEdge = run.first
@@ -1626,10 +1644,11 @@ object LocalCardReader {
                     val ideal = (run.first + i * stepF).toInt()
                     val searchR = max(4, (stepF * 0.22f).toInt())
                     var bestX = ideal
-                    var minWhite = Int.MAX_VALUE
+                    var bestScore = Int.MAX_VALUE
                     for (sx in (ideal - searchR).coerceAtLeast(prevEdge + 8)..(ideal + searchR).coerceAtMost(run.last - 8)) {
-                        if (colWhiteSum[sx] < minWhite) {
-                            minWhite = colWhiteSum[sx]
+                        val score = colMarginWhite[sx] * 8 + colWhiteSum[sx]
+                        if (score < bestScore) {
+                            bestScore = score
                             bestX = sx
                         }
                     }
@@ -1664,7 +1683,7 @@ object LocalCardReader {
                 }
             }
 
-            val inset = max(2, (stripH * 0.032f).toInt())
+            val inset = max(1, (stripH * 0.016f).toInt())
             val cornerW = min((cw * 0.86f).toInt(), (stripH * 0.36f).toInt()).coerceAtLeast(10)
             val cornerX0 = (slice.first + inset).coerceAtMost(sw - 1)
             val cornerX1 = (slice.first + cornerW).coerceAtMost(min(slice.last, sw - 1))
@@ -1675,9 +1694,10 @@ object LocalCardReader {
                 continue
             }
 
-            // Measure local neutral card face brightness so thin/anti-aliased strokes extract cleanly under screen glare
+            // Measure local neutral card face brightness + warm glare bias
             val whiteLums = IntArray((ry1 - ry0 + 1) * (cornerX1 - cornerX0 + 1))
             var whiteLumCount = 0
+            var warmRgSum = 0L
             for (ry in ry0..ry1) {
                 val off = ry * sw
                 for (x in cornerX0..cornerX1) {
@@ -1690,6 +1710,7 @@ object LocalCardReader {
                     val lum = (r * 30 + g * 59 + b * 11) / 100
                     if (maxC - minC < 45 && lum >= 150) {
                         whiteLums[whiteLumCount++] = lum
+                        warmRgSum += (r - g).toLong()
                     }
                 }
             }
@@ -1698,6 +1719,11 @@ object LocalCardReader {
                 whiteLums[(whiteLumCount * 3) / 4].coerceIn(170, 252)
             } else {
                 228
+            }
+            val warmBiasRG = if (whiteLumCount >= 8) {
+                (warmRgSum / whiteLumCount).toInt().coerceIn(0, 16)
+            } else {
+                0
             }
 
             // Detect dominant ink color strictly in pure top-left rank zone (before portrait frame/crown)
@@ -1709,7 +1735,7 @@ object LocalCardReader {
             for (ry in ry0..fy1) {
                 val off = ry * sw
                 for (x in cornerX0..fx1) {
-                    when (classifyCornerInkPixel(stripPixels[off + x], 0, cardWhiteLum)) {
+                    when (classifyCornerInkPixel(stripPixels[off + x], 0, cardWhiteLum, warmBiasRG)) {
                         1 -> leftRed += 1
                         3 -> leftBlue += 1
                         2 -> leftDark += 1
@@ -1730,7 +1756,7 @@ object LocalCardReader {
             for (ry in ry0..ryCinkMax) {
                 val off = ry * sw
                 for (x in cornerX0..cornerX1) {
-                    if (classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum) != 0) {
+                    if (classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum, warmBiasRG) != 0) {
                         cInk[x - cornerX0] += 1
                     }
                 }
@@ -1739,7 +1765,7 @@ object LocalCardReader {
                 for (ry in (ryCinkMax + 1)..ry1) {
                     val off = ry * sw
                     for (x in cornerX0..cornerX1) {
-                        if (classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum) != 0) {
+                        if (classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum, warmBiasRG) != 0) {
                             cInk[x - cornerX0] += 1
                         }
                     }
@@ -1783,7 +1809,7 @@ object LocalCardReader {
                 val off = ry * sw
                 var rowHits = 0
                 for (x in rx0..rx1) {
-                    val cls = classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum)
+                    val cls = classifyCornerInkPixel(stripPixels[off + x], forcedInk, cardWhiteLum, warmBiasRG)
                     if (cls != 0) {
                         rowHits += 1
                         when (cls) {
@@ -1840,7 +1866,8 @@ object LocalCardReader {
                 rankIsBlue,
                 maxRightX = min(cornerX1, rx1 + max(2, (stripH * 0.025f).toInt())),
                 forcedInkClass = forcedInk,
-                cardWhiteLum = cardWhiteLum
+                cardWhiteLum = cardWhiteLum,
+                warmBiasRG = warmBiasRG
             )
             if (suitRes == null) {
                 slots.add(null)
@@ -1857,7 +1884,7 @@ object LocalCardReader {
                 val dstOff = gy * gw
                 for (gx in 0 until gw) {
                     val p = stripPixels[srcOff + gx]
-                    val cls = classifyCornerInkPixel(p, forcedInk, cardWhiteLum)
+                    val cls = classifyCornerInkPixel(p, forcedInk, cardWhiteLum, warmBiasRG)
                     val on = cls != 0
                     mask[dstOff + gx] = on
                     glyphPx[dstOff + gx] = if (on) {
@@ -2003,7 +2030,7 @@ object LocalCardReader {
             }
         }
 
-        // 6. Instant sub-millisecond pixel-shape fallback + bidirectional duplicate collision recovery
+        // 6. Instant sub-millisecond pixel-shape fallback + bidirectional duplicate & server-blocked collision recovery
         val slotConf = FloatArray(slots.size)
         for (i in slots.indices) {
             val meta = slots[i] ?: continue
@@ -2023,16 +2050,38 @@ object LocalCardReader {
 
         val placedSlotByCode = LinkedHashMap<String, Int>()
         val finalBySlot = arrayOfNulls<String>(slots.size)
-        fun altCodeFor(slotIdx: Int, excludeCode: String): String? {
+        fun oppositeSameColorSuit(s: String): String = when (s) {
+            "S" -> "C"
+            "C" -> "S"
+            "H" -> "D"
+            else -> "H"
+        }
+        fun altCodeFor(slotIdx: Int, excludeCode: String, avoidSet: Set<String> = emptySet(), allowSuitSwap: Boolean = false): String? {
             val meta = slots[slotIdx] ?: return null
             val suit = meta.suit
-            val pxCand = if (meta.pixelScore >= 0.56f) meta.pixelGuess?.let { it + suit } else null
-            if (pxCand != null && pxCand != excludeCode && !placedSlotByCode.containsKey(pxCand)) {
+            val pxCand = if (meta.pixelScore >= 0.54f) meta.pixelGuess?.let { it + suit } else null
+            if (pxCand != null && pxCand != excludeCode && !placedSlotByCode.containsKey(pxCand) && !avoidSet.contains(pxCand)) {
                 return pxCand
             }
-            val altCand = if (meta.altScore >= 0.58f) meta.altGuess?.let { it + suit } else null
-            if (altCand != null && altCand != excludeCode && !placedSlotByCode.containsKey(altCand)) {
+            val altCand = if (meta.altScore >= 0.56f) meta.altGuess?.let { it + suit } else null
+            if (altCand != null && altCand != excludeCode && !placedSlotByCode.containsKey(altCand) && !avoidSet.contains(altCand)) {
                 return altCand
+            }
+            if (allowSuitSwap || meta.suitConf < 0.88f) {
+                val oppSuit = oppositeSameColorSuit(suit)
+                val curRank = slotRank[slotIdx]
+                if (curRank != null) {
+                    val oppPrimary = curRank + oppSuit
+                    if (oppPrimary != excludeCode && !placedSlotByCode.containsKey(oppPrimary) && !avoidSet.contains(oppPrimary)) {
+                        return oppPrimary
+                    }
+                }
+                if (meta.pixelScore >= 0.60f && meta.pixelGuess != null) {
+                    val oppPx = meta.pixelGuess + oppSuit
+                    if (oppPx != excludeCode && !placedSlotByCode.containsKey(oppPx) && !avoidSet.contains(oppPx)) {
+                        return oppPx
+                    }
+                }
             }
             return null
         }
@@ -2041,13 +2090,19 @@ object LocalCardReader {
             val meta = slots[i]
             val rk = slotRank[i]
             if (meta != null && rk != null) {
-                val primary = rk + meta.suit
+                var primary = rk + meta.suit
+                if (blockedCodes.contains(primary)) {
+                    val unblocked = altCodeFor(i, primary, avoidSet = blockedCodes, allowSuitSwap = meta.suitConf < 0.92f)
+                    if (unblocked != null) {
+                        primary = unblocked
+                    }
+                }
                 val existingIdx = placedSlotByCode[primary]
                 if (existingIdx == null) {
                     placedSlotByCode[primary] = i
                     finalBySlot[i] = primary
                 } else {
-                    val altPrev = if (slotConf[i] > slotConf[existingIdx]) altCodeFor(existingIdx, primary) else null
+                    val altPrev = if (slotConf[i] > slotConf[existingIdx]) altCodeFor(existingIdx, primary, avoidSet = blockedCodes, allowSuitSwap = true) else null
                     if (altPrev != null) {
                         placedSlotByCode.remove(primary)
                         placedSlotByCode[altPrev] = existingIdx
@@ -2055,12 +2110,12 @@ object LocalCardReader {
                         placedSlotByCode[primary] = i
                         finalBySlot[i] = primary
                     } else {
-                        val altCurr = altCodeFor(i, primary)
+                        val altCurr = altCodeFor(i, primary, avoidSet = blockedCodes, allowSuitSwap = true)
                         if (altCurr != null) {
                             placedSlotByCode[altCurr] = i
                             finalBySlot[i] = altCurr
                         } else {
-                            val altPrevFallback = altCodeFor(existingIdx, primary)
+                            val altPrevFallback = altCodeFor(existingIdx, primary, allowSuitSwap = true)
                             if (altPrevFallback != null) {
                                 placedSlotByCode.remove(primary)
                                 placedSlotByCode[altPrevFallback] = existingIdx
@@ -2074,7 +2129,38 @@ object LocalCardReader {
             }
             meta?.rankBmp?.recycle()
         }
-        val finalList = finalBySlot.filterNotNull()
+
+        var finalList = finalBySlot.filterNotNull()
+        if (finalList.size in 9 until maxCards && cardSlices.isNotEmpty()) {
+            // 7. Strict white-strip-only ML Kit rescue pass when 1-4 cards were missed (excludes username/table completely)
+            val cropX0 = (cardSlices.first().first - 6).coerceAtLeast(0)
+            val cropX1 = (cardSlices.last().last + 6).coerceAtMost(sw - 1)
+            val cwCrop = cropX1 - cropX0 + 1
+            if (cwCrop >= 180 && stripH >= 32) {
+                val stripBmp = Bitmap.createBitmap(src, cropX0, stripY0, cwCrop, stripH)
+                val zoomScale = min(2.2f, 2200f / cwCrop.toFloat()).coerceAtLeast(1.4f)
+                val zw = (cwCrop * zoomScale).toInt().coerceAtLeast(cwCrop)
+                val zh = (stripH * zoomScale).toInt().coerceAtLeast(stripH)
+                val zoomedStrip = Bitmap.createScaledBitmap(stripBmp, zw, zh, true)
+                stripBmp.recycle()
+                val rescueList = try {
+                    scanBitmapDirect(zoomedStrip, "auto", maxCards)
+                } finally {
+                    zoomedStrip.recycle()
+                }
+                if (rescueList.isNotEmpty()) {
+                    val merged = LinkedHashSet(finalList)
+                    for (cand in rescueList) {
+                        if (merged.size >= maxCards) break
+                        if (!merged.contains(cand) && !blockedCodes.contains(cand)) {
+                            merged.add(cand)
+                        }
+                    }
+                    finalList = merged.toList()
+                }
+            }
+        }
+
         if (finalList.size < 9) return emptyList()
         return finalList.take(maxCards)
     }
@@ -2252,7 +2338,8 @@ object LocalCardReader {
         rankIsBlue: Boolean,
         maxRightX: Int = w - 1,
         forcedInkClass: Int = 0,
-        cardWhiteLum: Int = 228
+        cardWhiteLum: Int = 228,
+        warmBiasRG: Int = 0
     ): Pair<String, Float>? {
         val rh = max(box.height(), 12)
         val rw = max(box.width(), 10)
@@ -2277,7 +2364,7 @@ object LocalCardReader {
             val rowOff = y * w
             var rowInk = 0
             for (x in sx0..sx1) {
-                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum)
+                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum, warmBiasRG)
                 if (cls != 0) rowInk += 1
             }
             if (rowInk >= 2) {
@@ -2305,7 +2392,7 @@ object LocalCardReader {
         for (y in inkStartY..inkEndY) {
             val rowOff = y * w
             for (x in sx0..sx1) {
-                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum)
+                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum, warmBiasRG)
                 if (cls != 0) {
                     colCounts[x - sx0] += 1
                     when (cls) {
@@ -2380,7 +2467,7 @@ object LocalCardReader {
             var runs = 0
             for (c in 0 until suitW) {
                 val x = sx0 + cLeft + c
-                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum)
+                val cls = classifyCornerInkPixel(pixels[rowOff + x], forcedInkClass, cardWhiteLum, warmBiasRG)
                 val on = cls != 0
                 if (on) {
                     totalInk += 1
@@ -2543,6 +2630,7 @@ class ScreenScanService : Service() {
     @Volatile private var roundLocked = false
     private val roundGeneration = AtomicInteger(0)
     @Volatile private var lastSyncedFullCards: List<String> = emptyList()
+    @Volatile private var serverBlockedCards: Set<String> = emptySet()
     @Volatile private var pendingRetryCards: List<String>? = null
     @Volatile private var pendingRetryKeepFull: Boolean = true
     @Volatile private var pendingRetryGen: Int = 0
@@ -2586,6 +2674,7 @@ class ScreenScanService : Service() {
                 rotationLocked = false
                 prevThumb = null
                 pendingRetryCards = null
+                serverBlockedCards = emptySet()
                 updateFloatingCoin(lastCardsCount)
                 if (!isScanning.get()) {
                     captureAndSendFrame(force = true, manualTap = true)
@@ -3486,6 +3575,8 @@ class ScreenScanService : Service() {
                         val rSeq = obj.optInt("resetSeq", 0)
                         val iSeq = obj.optInt("indukSeq", 0)
                         val sRev = obj.optString("strategyRev", "")
+                        val scObj = obj.optJSONObject("slotCounts")
+                        val serverSlotCount = scObj?.optInt(slot, -1) ?: -1
                         if (lastKnownResetSeq == -1) {
                             lastKnownResetSeq = rSeq
                         } else if (rSeq != lastKnownResetSeq) {
@@ -3502,6 +3593,7 @@ class ScreenScanService : Service() {
                             lastSentSignature = ""
                             lastCardsCount = 0
                             lastSyncedFullCards = emptyList()
+                            serverBlockedCards = emptySet()
                             pendingRetryCards = null
                             prevThumb = null
                             updateFloatingCoin(0)
@@ -3509,6 +3601,13 @@ class ScreenScanService : Service() {
                                 removeStrategyPanelImmediate()
                                 updateStatus("Meja di-reset, siap ronde baru ($slot)")
                             }
+                        } else if (roundLocked && pendingRetryCards == null && serverSlotCount in 1..12) {
+                            // Server stripped a duplicate or lost a card; unlock automatically so phone re-scans to 13/13
+                            roundLocked = false
+                            lastSentSignature = ""
+                            lastCardsCount = serverSlotCount
+                            lastSyncedFullCards = emptyList()
+                            updateFloatingCoin(serverSlotCount, pendingSync = false)
                         }
                         if (lastKnownIndukSeq == -1) {
                             lastKnownIndukSeq = iSeq
@@ -3564,24 +3663,36 @@ class ScreenScanService : Service() {
         worker.execute {
             try {
                 if (retryGen != roundGeneration.get()) return@execute
-                pushCardsToRoom(retryCards, keepFull = keepFullFlag)
+                val (savedCards, otherCards) = pushCardsToRoom(retryCards, keepFull = keepFullFlag)
                 if (retryGen == roundGeneration.get()) {
                     pendingRetryCards = null
-                    lastSentSignature = retryCards.joinToString(",")
-                    lastCardsCount = retryCards.size
-                    if (retryCards.size >= 13) {
+                    serverBlockedCards = otherCards
+                    lastCardsCount = savedCards.size
+                    if (savedCards.size >= 13) {
                         roundLocked = true
-                        lastSyncedFullCards = retryCards
-                    }
-                    updateFloatingCoin(retryCards.size, pendingSync = false)
-                    mainHandler.post {
-                        val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
-                        updateStatus("Terkirim ${retryCards.size}/13 ke Induk ($roomCode · $tag): ${retryCards.joinToString(" ")}")
+                        lastSyncedFullCards = savedCards
+                        lastSentSignature = savedCards.joinToString(",")
+                        updateFloatingCoin(13, pendingSync = false)
+                        mainHandler.post {
+                            val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
+                            updateStatus("Terkirim 13/13 ke Induk ($roomCode · $tag): ${savedCards.joinToString(" ")}")
+                        }
+                    } else {
+                        roundLocked = false
+                        lastSyncedFullCards = emptyList()
+                        lastSentSignature = ""
+                        updateFloatingCoin(savedCards.size, pendingSync = false)
+                        mainHandler.post {
+                            updateStatus("Masih ${savedCards.size}/13 di Induk (1 kartu bentrok, scan ulang otomatis...)")
+                        }
                     }
                 }
-            } catch (_: Exception) {
+            } catch (err: Exception) {
                 if (retryGen == roundGeneration.get()) {
                     updateFloatingCoin(retryCards.size, pendingSync = true)
+                    mainHandler.post {
+                        updateStatus("Ulang kirim ${retryCards.size}/13: ${err.message ?: "Cek koneksi/Login"}")
+                    }
                 }
             } finally {
                 isScanning.set(false)
@@ -3713,6 +3824,7 @@ class ScreenScanService : Service() {
                 lastCardsCount = 0
                 lastSentSignature = ""
                 lastSyncedFullCards = emptyList()
+                serverBlockedCards = emptySet()
                 pendingRetryCards = null
                 updateFloatingCoin(0)
             }
@@ -3775,7 +3887,8 @@ class ScreenScanService : Service() {
                             13,
                             preferredRotationDeg,
                             allowFallbackRotations = allowAltRot,
-                            stripOnly = true
+                            stripOnly = true,
+                            blockedCodes = serverBlockedCards
                         )
                         if (res.size >= 9) {
                             preferredRotationDeg = usedDeg
@@ -3812,9 +3925,19 @@ class ScreenScanService : Service() {
                     val cachedFull = lastSyncedFullCards
                     if (force && cachedFull.size == 13) {
                         try {
-                            pushCardsToRoom(cachedFull, keepFull = true)
-                            pendingRetryCards = null
-                            updateFloatingCoin(13, pendingSync = false)
+                            val (savedCards, otherCards) = pushCardsToRoom(cachedFull, keepFull = true)
+                            serverBlockedCards = otherCards
+                            if (savedCards.size >= 13) {
+                                pendingRetryCards = null
+                                lastSyncedFullCards = savedCards
+                                updateFloatingCoin(13, pendingSync = false)
+                            } else {
+                                roundLocked = false
+                                lastCardsCount = savedCards.size
+                                lastSyncedFullCards = emptyList()
+                                lastSentSignature = ""
+                                updateFloatingCoin(savedCards.size, pendingSync = false)
+                            }
                         } catch (_: Exception) {
                             pendingRetryCards = cachedFull
                             pendingRetryKeepFull = true
@@ -3834,18 +3957,29 @@ class ScreenScanService : Service() {
                     val shouldPush = force || manualTap || sig != lastSentSignature || (cards.size >= 13 && lastSyncedFullCards.size < 13)
                     if (shouldPush) {
                         try {
-                            pushCardsToRoom(cards, keepFull = !manualTap)
+                            val (savedCards, otherCards) = pushCardsToRoom(cards, keepFull = !manualTap)
                             if (scanGen != roundGeneration.get()) return@execute
                             pendingRetryCards = null
-                            lastSentSignature = sig
-                            if (cards.size >= 13) {
+                            serverBlockedCards = otherCards
+                            lastCardsCount = savedCards.size
+                            if (savedCards.size >= 13) {
                                 roundLocked = true
-                                lastSyncedFullCards = cards
+                                lastSyncedFullCards = savedCards
+                                lastSentSignature = savedCards.joinToString(",")
+                            } else {
+                                roundLocked = false
+                                lastSyncedFullCards = emptyList()
+                                // Keep signature empty if local had 13 but server kept <13 so next frame retries immediately
+                                lastSentSignature = if (cards.size >= 13) "" else sig
                             }
-                            updateFloatingCoin(cards.size, pendingSync = false)
+                            updateFloatingCoin(savedCards.size, pendingSync = false)
                             mainHandler.post {
                                 val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
-                                updateStatus("Terkirim ${cards.size}/13 ke Induk ($roomCode · $tag): ${cards.joinToString(" ")}")
+                                if (cards.size >= 13 && savedCards.size < 13) {
+                                    updateStatus("Masih ${savedCards.size}/13 di Induk (1 kartu bentrok dengan HP lain, melengkapi ulang...)")
+                                } else {
+                                    updateStatus("Terkirim ${savedCards.size}/13 ke Induk ($roomCode · $tag): ${savedCards.joinToString(" ")}")
+                                }
                             }
                         } catch (pushErr: Exception) {
                             if (scanGen == roundGeneration.get()) {
@@ -3863,7 +3997,7 @@ class ScreenScanService : Service() {
                         if (cards.size >= 13 && lastSyncedFullCards.size == 13) {
                             roundLocked = true
                         }
-                        updateFloatingCoin(cards.size, pendingSync = false)
+                        updateFloatingCoin(lastCardsCount, pendingSync = false)
                     }
                 } else {
                     if (!roundLocked) {
@@ -3944,7 +4078,7 @@ class ScreenScanService : Service() {
         return latestCards.take(13)
     }
 
-    private fun pushCardsToRoom(cards: List<String>, keepFull: Boolean = true) {
+    private fun pushCardsToRoom(cards: List<String>, keepFull: Boolean = true): Pair<List<String>, Set<String>> {
         val conn = (URL("$baseUrl/api/room/$roomCode/action").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"
             setRequestProperty("Content-Type", "application/json")
@@ -3958,27 +4092,51 @@ class ScreenScanService : Service() {
             doOutput = true
         }
 
-        val body = JSONObject().apply {
-            put("type", "slot:set")
-            put("slot", slot)
-            put("cards", JSONArray(cards))
-            put("keepFull", keepFull)
-        }
-
-        OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
-        val code = conn.responseCode
         try {
-            val s = if (code in 200..299) conn.inputStream else conn.errorStream
-            s?.use { it.readBytes() }
-        } catch (_: Exception) {
-        }
-        if (code in 300..399) {
+            val body = JSONObject().apply {
+                put("type", "slot:set")
+                put("slot", slot)
+                put("cards", JSONArray(cards))
+                put("keepFull", keepFull)
+            }
+
+            OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
+            val code = conn.responseCode
+            val respText = try {
+                val s = if (code in 200..299) conn.inputStream else conn.errorStream
+                s?.bufferedReader()?.use { it.readText() }.orEmpty()
+            } catch (_: Exception) {
+                ""
+            }
+            if (code in 300..399) {
+                throw RuntimeException("Kirim kamar ditolak! Tekan '1. LOGIN SERVER' di APK.")
+            }
+            if (code !in 200..299) {
+                throw RuntimeException("Gagal kirim ke kamar (HTTP $code).")
+            }
+            if (respText.startsWith("<")) {
+                throw RuntimeException("Sesi login habis! Tekan '1. LOGIN SERVER' di APK.")
+            }
+            return try {
+                val obj = JSONObject(respText)
+                val slotsObj = obj.optJSONObject("slots")
+                if (slotsObj != null) {
+                    val savedMine = cardArrayToList(slotsObj.optJSONArray(slot))
+                    val others = mutableSetOf<String>()
+                    for (otherSlot in arrayOf("p1", "p2", "p3")) {
+                        if (otherSlot != slot) {
+                            others.addAll(cardArrayToList(slotsObj.optJSONArray(otherSlot)))
+                        }
+                    }
+                    savedMine to others
+                } else {
+                    cards to emptySet()
+                }
+            } catch (_: Exception) {
+                cards to emptySet()
+            }
+        } finally {
             conn.disconnect()
-            throw RuntimeException("Kirim kamar ditolak! Tekan '1. LOGIN SERVER' di APK.")
-        }
-        if (code !in 200..299) {
-            conn.disconnect()
-            throw RuntimeException("Gagal kirim ke kamar (HTTP $code).")
         }
     }
 
@@ -3987,6 +4145,7 @@ class ScreenScanService : Service() {
         roundGeneration.incrementAndGet()
         pendingRetryCards = null
         lastSyncedFullCards = emptyList()
+        serverBlockedCards = emptySet()
         currentKingSlot = ""
         latestStrategyJson = null
         pollRunnable?.let { mainHandler.removeCallbacks(it) }
