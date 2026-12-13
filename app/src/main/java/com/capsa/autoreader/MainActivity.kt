@@ -709,6 +709,214 @@ class MainActivity : AppCompatActivity() {
                         .putBoolean("serverLoggedIn", true)
                         .apply()
                     updateLoginBadge()
+
+                    val indukPatchJs = """
+                    (function() {
+                      if (window.__capsaIndukPatchInstalled) return;
+                      window.__capsaIndukPatchInstalled = true;
+
+                      var styleEl = document.createElement('style');
+                      styleEl.textContent =
+                        '.capsa-flip-col { display: flex !important; flex-direction: column !important; gap: 1.25rem !important; }' +
+                        '.capsa-flip-col > * { margin-top: 0 !important; }' +
+                        '.capsa-flip-builder { display: flex !important; flex-direction: column !important; gap: 0.75rem !important; }' +
+                        '.capsa-flip-builder > * { margin-top: 0 !important; }';
+                      document.head.appendChild(styleEl);
+
+                      function findButtonExactOrSub(substr, exactOnly) {
+                        var btns = document.querySelectorAll('button');
+                        for (var i = 0; i < btns.length; i++) {
+                          var txt = (btns[i].innerText || btns[i].textContent || '').trim();
+                          if (exactOnly ? (txt === substr) : (txt.indexOf(substr) !== -1)) {
+                            return btns[i];
+                          }
+                        }
+                        return null;
+                      }
+
+                      function replaceButtonText(btn, fromStr, toStr) {
+                        if (!btn) return;
+                        var walker = document.createTreeWalker(btn, NodeFilter.SHOW_TEXT, null, false);
+                        var node;
+                        while ((node = walker.nextNode())) {
+                          if (node.nodeValue && node.nodeValue.indexOf(fromStr) !== -1) {
+                            node.nodeValue = node.nodeValue.split(fromStr).join(toStr);
+                          }
+                        }
+                      }
+
+                      var isApplying = false;
+                      function applyUiPatches() {
+                        if (isApplying) return;
+                        isApplying = true;
+                        try {
+                          var btns = document.querySelectorAll('button');
+                          for (var i = 0; i < btns.length; i++) {
+                            var t = (btns[i].innerText || btns[i].textContent || '').trim();
+                            if (t.indexOf('REFRESH DISPLAY') !== -1) {
+                              replaceButtonText(btns[i], 'REFRESH DISPLAY', 'DISPLAY');
+                              if (btns[i].getAttribute('data-capsa-display') !== '1') {
+                                btns[i].setAttribute('data-capsa-display', '1');
+                              }
+                            } else if (t === 'DISPLAY') {
+                              if (btns[i].getAttribute('data-capsa-display') !== '1') {
+                                btns[i].setAttribute('data-capsa-display', '1');
+                              }
+                            }
+                          }
+
+                          var ps = document.querySelectorAll('p');
+                          for (var p = 0; p < ps.length; p++) {
+                            var pt = ps[p].textContent || '';
+                            if (pt.indexOf('tetap tampil sampai tekan Reset Meja') !== -1) {
+                              ps[p].textContent = '13 kartu sisa & susunan siap — saat ronde baru mulai, cukup tekan DISPLAY 1x untuk ganti kartu baru.';
+                            } else if (pt.indexOf('Bawah 5 · Tengah 5 · Atas 3') !== -1) {
+                              ps[p].textContent = pt.replace('Bawah 5 · Tengah 5 · Atas 3', 'Atas 3 · Tengah 5 · Bawah 5');
+                            }
+                          }
+
+                          var s13 = document.getElementById('sisa-13');
+                          if (s13) {
+                            var h2 = s13.querySelector('h2');
+                            if (h2 && h2.textContent && h2.textContent.indexOf('Sisa Kartu Terkunci (Reset Meja untuk ulang)') !== -1) {
+                              h2.textContent = h2.textContent.replace('Sisa Kartu Terkunci (Reset Meja untuk ulang)', 'Sisa Kartu Ronde Ini (Tekan DISPLAY di ronde baru)');
+                            }
+                          }
+
+                          var susunan = document.getElementById('susunan');
+                          if (susunan) {
+                            var sub = susunan.querySelector('p');
+                            if (sub && sub.textContent && sub.textContent.indexOf('Bawah paling kuat') === 0) {
+                              sub.textContent = 'Atas ringan · Tengah menengah · Bawah paling kuat · Pair tidak dipecah';
+                            }
+                            var listBox = susunan.querySelector('div.pt-4');
+                            if (listBox) {
+                              if (!listBox.classList.contains('capsa-flip-col')) {
+                                listBox.classList.add('capsa-flip-col');
+                              }
+                              var ch = listBox.children;
+                              var dividerCount = 0;
+                              for (var j = 0; j < ch.length; j++) {
+                                var el = ch[j];
+                                var text = el.innerText || el.textContent || '';
+                                var targetOrder = '';
+                                if (el.getAttribute('role') === 'tablist') {
+                                  targetOrder = '2';
+                                } else if (text.indexOf('Terdeteksi Susunan Spesial') !== -1) {
+                                  targetOrder = '1';
+                                } else if (el.tagName === 'P') {
+                                  targetOrder = '3';
+                                } else if (text.indexOf('Atas (3 Kartu)') !== -1) {
+                                  targetOrder = '4';
+                                } else if (el.className && el.className.indexOf('border-t') !== -1) {
+                                  dividerCount += 1;
+                                  targetOrder = dividerCount === 1 ? '5' : '7';
+                                } else if (text.indexOf('Tengah (5 Kartu)') !== -1) {
+                                  targetOrder = '6';
+                                } else if (text.indexOf('Bawah (5 Kartu)') !== -1) {
+                                  targetOrder = '8';
+                                }
+                                if (targetOrder && el.style.order !== targetOrder) {
+                                  el.style.order = targetOrder;
+                                }
+                              }
+                            }
+                          }
+
+                          var builder = document.getElementById('susun-induk-raja');
+                          if (builder) {
+                            var divs = builder.querySelectorAll('div');
+                            for (var d = 0; d < divs.length; d++) {
+                              var dc = divs[d].children;
+                              if (dc.length === 3 &&
+                                  (dc[0].textContent || '').indexOf('BAWAH (') !== -1 &&
+                                  (dc[1].textContent || '').indexOf('TENGAH (') !== -1 &&
+                                  (dc[2].textContent || '').indexOf('ATAS (') !== -1) {
+                                if (!divs[d].classList.contains('capsa-flip-builder')) {
+                                  divs[d].classList.add('capsa-flip-builder');
+                                }
+                                if (dc[2].style.order !== '1') dc[2].style.order = '1';
+                                if (dc[1].style.order !== '2') dc[1].style.order = '2';
+                                if (dc[0].style.order !== '3') dc[0].style.order = '3';
+                                break;
+                              }
+                            }
+                          }
+                        } finally {
+                          isApplying = false;
+                        }
+                      }
+
+                      var bypassClick = false;
+                      var resettingNow = false;
+                      document.addEventListener('click', function(e) {
+                        if (bypassClick) return;
+                        var btn = e.target && e.target.closest ? e.target.closest('button') : null;
+                        if (!btn) return;
+                        var label = (btn.innerText || btn.textContent || '').trim();
+                        if (btn.getAttribute('data-capsa-display') !== '1' && label !== 'DISPLAY' && label !== 'REFRESH DISPLAY') {
+                          return;
+                        }
+                        if (resettingNow) {
+                          e.preventDefault();
+                          e.stopImmediatePropagation();
+                          return;
+                        }
+
+                        var bodyTxt = document.body ? (document.body.innerText || '') : '';
+                        var hasFullRound =
+                          bodyTxt.indexOf('P1: 13/13 | P2: 13/13 | P3: 13/13') !== -1 ||
+                          bodyTxt.indexOf('Masuk 39/39') !== -1 ||
+                          bodyTxt.indexOf('Sisa Kartu Terkunci') !== -1 ||
+                          bodyTxt.indexOf('Sisa Kartu Ronde Ini') !== -1;
+
+                        if (!hasFullRound) return;
+
+                        var resetBtn = findButtonExactOrSub('Reset Meja', false);
+                        if (!resetBtn) return;
+
+                        e.preventDefault();
+                        e.stopImmediatePropagation();
+                        resettingNow = true;
+
+                        resetBtn.click();
+
+                        var tries = 0;
+                        var timer = setInterval(function() {
+                          tries += 1;
+                          var txtNow = document.body ? (document.body.innerText || '') : '';
+                          var cleared =
+                            txtNow.indexOf('Masuk 0/39') !== -1 &&
+                            txtNow.indexOf('Sisa Kartu Terkunci') === -1 &&
+                            txtNow.indexOf('Sisa Kartu Ronde Ini') === -1;
+                          if ((cleared && tries >= 2) || tries >= 10) {
+                            clearInterval(timer);
+                            setTimeout(function() {
+                              resettingNow = false;
+                              var targetBtn =
+                                document.querySelector('button[data-capsa-display="1"]') ||
+                                findButtonExactOrSub('DISPLAY', true) ||
+                                findButtonExactOrSub('REFRESH DISPLAY', false);
+                              if (targetBtn) {
+                                bypassClick = true;
+                                targetBtn.click();
+                                setTimeout(function() { bypassClick = false; }, 120);
+                              }
+                            }, 240);
+                          }
+                        }, 50);
+                      }, true);
+
+                      applyUiPatches();
+                      var obs = new MutationObserver(function() {
+                        applyUiPatches();
+                      });
+                      if (document.body) {
+                        obs.observe(document.body, { childList: true, subtree: true, characterData: true });
+                      }
+                    })();
+                    """.trimIndent()
+                    view?.evaluateJavascript(indukPatchJs, null)
                 }
             }
         }
