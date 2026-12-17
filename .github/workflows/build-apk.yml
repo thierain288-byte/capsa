@@ -30,6 +30,27 @@ jobs:
             if [ -n "$F" ]; then mkdir -p app/src/main/java/com/capsa/autoreader && cp "$F" app/src/main/java/com/capsa/autoreader/MainActivity.kt; fi
           fi
 
+      - name: Create accessibility & string resources
+        run: |
+          mkdir -p app/src/main/res/xml app/src/main/res/values
+          cat << 'EOF' > app/src/main/res/xml/capsa_accessibility.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:description="@string/capsa_acc_desc"
+              android:notificationTimeout="100" />
+          EOF
+          cat << 'EOF' > app/src/main/res/values/strings.xml
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">Capsa Susun 4HP</string>
+              <string name="capsa_acc_desc">Auto-Susun 13 kartu Capsa otomatis (Bawah-Tengah-Atas) dan berhenti sebelum tombol Konfirmasi.</string>
+          </resources>
+          EOF
+
       - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
