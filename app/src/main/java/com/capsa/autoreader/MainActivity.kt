@@ -1,6 +1,8 @@
 package com.capsa.autoreader
 
 import android.Manifest
+import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.app.Activity
 import android.app.Dialog
 import android.app.Notification
@@ -21,6 +23,7 @@ import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Paint
+import android.graphics.Path
 import android.graphics.PixelFormat
 import android.graphics.Rect
 import android.graphics.Typeface
@@ -50,6 +53,7 @@ import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.accessibility.AccessibilityEvent
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
@@ -59,6 +63,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.LinearLayout
 import android.widget.RadioButton
@@ -112,7 +117,9 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rgTrigger: RadioGroup
     private lateinit var rbTriggerDisplay: RadioButton
     private lateinit var rbTriggerAuto: RadioButton
+    private lateinit var cbAutoSusun: CheckBox
     private lateinit var tvAuthBadge: TextView
+    private lateinit var tvAccBadge: TextView
     private lateinit var tvStatus: TextView
     private lateinit var btnStart: Button
     private lateinit var btnStop: Button
@@ -165,8 +172,9 @@ class MainActivity : AppCompatActivity() {
             val platform = selectedPlatform()
             val engine = selectedEngine()
             val triggerMode = selectedTriggerMode()
+            val autoSusun = cbAutoSusun.isChecked
 
-            savePrefs(room, slot, platform, serverUrl, engine, triggerMode)
+            savePrefs(room, slot, platform, serverUrl, engine, triggerMode, autoSusun)
 
             val svcIntent = Intent(this, ScreenScanService::class.java).apply {
                 action = ScreenScanService.ACTION_START
@@ -178,11 +186,13 @@ class MainActivity : AppCompatActivity() {
                 putExtra(ScreenScanService.EXTRA_SERVER_URL, serverUrl)
                 putExtra(ScreenScanService.EXTRA_SCAN_ENGINE, engine)
                 putExtra(ScreenScanService.EXTRA_TRIGGER_MODE, triggerMode)
+                putExtra(ScreenScanService.EXTRA_AUTO_SUSUN, autoSusun)
             }
             ContextCompat.startForegroundService(this, svcIntent)
             val engineLabel = if (engine == "local") "Lokal Cepat" else "AI Server"
             val trigLabel = if (triggerMode == "display") "Tekan DISPLAY Induk" else "Otomatis"
-            tvStatus.text = "Aktif ($slot · $room · $engineLabel · $trigLabel). Buka PKV / IDNPoker!"
+            val autoLabel = if (autoSusun && CapsaAutoTapService.isReady()) "Auto-Susun ON" else "Panel Saja"
+            tvStatus.text = "Aktif ($slot · $room · $engineLabel · $trigLabel · $autoLabel). Buka PKV / IDNPoker!"
         } else {
             Toast.makeText(this, "Izin tangkap layar dibatalkan", Toast.LENGTH_SHORT).show()
         }
@@ -217,7 +227,15 @@ class MainActivity : AppCompatActivity() {
     private fun selectedTriggerMode(): String =
         if (rgTrigger.checkedRadioButtonId == rbTriggerDisplay.id) "display" else "auto"
 
-    private fun savePrefs(room: String, role: String, platform: String, serverUrl: String, engine: String, triggerMode: String) {
+    private fun savePrefs(
+        room: String,
+        role: String,
+        platform: String,
+        serverUrl: String,
+        engine: String,
+        triggerMode: String,
+        autoSusun: Boolean
+    ) {
         getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit()
             .putString("room", room)
             .putString("slot", role)
@@ -225,16 +243,17 @@ class MainActivity : AppCompatActivity() {
             .putString("serverUrl", serverUrl)
             .putString("engine", engine)
             .putString("triggerMode", triggerMode)
+            .putBoolean("autoSusun", autoSusun)
             .apply()
     }
 
     private fun refreshRoleButtons() {
         val isInduk = rgRole.checkedRadioButtonId == rbInduk.id
         if (isInduk) {
-            btnStart.text = "2. BUKA DISPLAY INDUK (APK TANPA LIMIT)"
+            btnStart.text = "3. BUKA DISPLAY INDUK (APK TANPA LIMIT)"
             btnStop.visibility = View.GONE
         } else {
-            btnStart.text = "2. MULAI SIAGA SCAN LAYAR"
+            btnStart.text = "3. MULAI SIAGA SCAN + AUTO-SUSUN"
             btnStop.visibility = View.VISIBLE
         }
     }
@@ -340,6 +359,18 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(rgTrigger)
 
+        cbAutoSusun = CheckBox(this).apply {
+            text = "Auto-Susun 13 Kartu Otomatis (Berhenti sebelum Konfirmasi)"
+            setTextColor(Color.parseColor("#34D399"))
+            textSize = 13f
+            setTypeface(null, Typeface.BOLD)
+            isChecked = true
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(cbAutoSusun)
+
         root.addView(label("URL Server Sinkron:"))
         etServerUrl = EditText(this).apply {
             setText(ScreenScanService.DEFAULT_BASE_URL)
@@ -362,6 +393,17 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(tvAuthBadge)
 
+        tvAccBadge = TextView(this).apply {
+            text = "Izin Auto-Susun: Cek..."
+            setTextColor(Color.parseColor("#FB7185"))
+            textSize = 12f
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+            lp.topMargin = dp(4)
+            layoutParams = lp
+        }
+        root.addView(tvAccBadge)
+
         val btnLogin = Button(this).apply {
             text = "1. LOGIN SERVER (WAJIB SEKALI)"
             setBackgroundColor(Color.parseColor("#F59E0B"))
@@ -373,8 +415,19 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(btnLogin)
 
+        val btnAccessibility = Button(this).apply {
+            text = "2. AKTIFKAN AUTO-SUSUN (AKSESIBILITAS)"
+            setBackgroundColor(Color.parseColor("#38BDF8"))
+            setTextColor(Color.parseColor("#082F49"))
+            setTypeface(null, Typeface.BOLD)
+            val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(48))
+            lp.topMargin = dp(10)
+            layoutParams = lp
+        }
+        root.addView(btnAccessibility)
+
         btnStart = Button(this).apply {
-            text = "2. MULAI BACA LAYAR OTOMATIS"
+            text = "3. MULAI SIAGA SCAN + AUTO-SUSUN"
             setBackgroundColor(Color.parseColor("#10B981"))
             setTextColor(Color.parseColor("#052E16"))
             setTypeface(null, Typeface.BOLD)
@@ -396,9 +449,9 @@ class MainActivity : AppCompatActivity() {
         root.addView(btnStop)
 
         tvStatus = TextView(this).apply {
-            text = "Status: Siap pakai (Lokal Tanpa Limit). Pilih P1/P2/P3 atau INDUK lalu tekan tombol hijau."
+            text = "Tips Android 13+: Jika izin Aksesibilitas 'Capsa Susun 4HP' abu-abu, buka Info Aplikasi APK ini → titik tiga kanan atas → Izinkan setelan terbatas. Auto-Susun berhenti setelah 13 kartu terpasang agar bisa cek & tekan Konfirmasi sendiri."
             setTextColor(Color.parseColor("#E2E8F0"))
-            textSize = 13f
+            textSize = 12.5f
             setBackgroundColor(Color.parseColor("#131F1B"))
             setPadding(dp(14), dp(14), dp(14), dp(14))
             val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
@@ -431,6 +484,7 @@ class MainActivity : AppCompatActivity() {
             "display" -> rgTrigger.check(rbTriggerDisplay.id)
             else -> rgTrigger.check(rbTriggerAuto.id)
         }
+        cbAutoSusun.isChecked = prefs.getBoolean("autoSusun", true)
         activeEngineMode = selectedEngine()
 
         rgEngine.setOnCheckedChangeListener { _, _ ->
@@ -443,6 +497,15 @@ class MainActivity : AppCompatActivity() {
             openLoginDialog()
         }
 
+        btnAccessibility.setOnClickListener {
+            try {
+                startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                Toast.makeText(this, "Cari 'Capsa Susun 4HP' lalu aktifkan", Toast.LENGTH_LONG).show()
+            } catch (_: Exception) {
+                Toast.makeText(this, "Buka Setelan → Aksesibilitas → Capsa Susun 4HP", Toast.LENGTH_LONG).show()
+            }
+        }
+
         btnStart.setOnClickListener {
             val room = currentRoomCode()
             val role = selectedRole()
@@ -450,7 +513,8 @@ class MainActivity : AppCompatActivity() {
             val serverUrl = currentServerUrl()
             val engine = selectedEngine()
             val triggerMode = selectedTriggerMode()
-            savePrefs(room, role, platform, serverUrl, engine, triggerMode)
+            val autoSusun = cbAutoSusun.isChecked
+            savePrefs(room, role, platform, serverUrl, engine, triggerMode, autoSusun)
 
             if (role == "induk") {
                 if (ContextCompat.checkSelfPermission(this, Manifest.permission.CAMERA)
@@ -461,6 +525,14 @@ class MainActivity : AppCompatActivity() {
                     openIndukDialog()
                 }
                 return@setOnClickListener
+            }
+
+            if (autoSusun && !CapsaAutoTapService.isReady()) {
+                Toast.makeText(
+                    this,
+                    "Aktifkan dulu tombol 2 (Aksesibilitas) agar Auto-Susun 13 kartu otomatis berjalan!",
+                    Toast.LENGTH_LONG
+                ).show()
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
@@ -495,6 +567,13 @@ class MainActivity : AppCompatActivity() {
         } else {
             tvAuthBadge.text = "Sesi Server: Belum login — tekan tombol 1 dulu"
             tvAuthBadge.setTextColor(Color.parseColor("#FBBF24"))
+        }
+        if (CapsaAutoTapService.isReady()) {
+            tvAccBadge.text = "Izin Auto-Susun: AKTIF (Siap Susun 13 Kartu!)"
+            tvAccBadge.setTextColor(Color.parseColor("#34D399"))
+        } else {
+            tvAccBadge.text = "Izin Auto-Susun: BELUM AKTIF — tekan tombol 2 untuk aktifkan"
+            tvAccBadge.setTextColor(Color.parseColor("#FB7185"))
         }
     }
 
@@ -946,6 +1025,11 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
+    override fun onResume() {
+        super.onResume()
+        updateLoginBadge()
+    }
+
     override fun onStop() {
         super.onStop()
         try {
@@ -1046,6 +1130,79 @@ object LocalCardReader {
             y += stepY
         }
         return false
+    }
+
+    data class StripScanResult(
+        val cards: List<String>,
+        val cardRects: Map<String, Rect>,
+        val bmpW: Int,
+        val bmpH: Int
+    )
+
+    private fun unrotateRect(r: Rect, rotW: Int, rotH: Int, deg: Int): Rect {
+        fun mapPt(rx: Int, ry: Int): Pair<Int, Int> = when (((deg % 360) + 360) % 360) {
+            90 -> ry to (rotW - rx)
+            180 -> (rotW - rx) to (rotH - ry)
+            270 -> (rotH - ry) to rx
+            else -> rx to ry
+        }
+        val (x1, y1) = mapPt(r.left, r.top)
+        val (x2, y2) = mapPt(r.right, r.bottom)
+        return Rect(min(x1, x2), min(y1, y2), max(x1, x2), max(y1, y2))
+    }
+
+    private fun unrotateStripResult(res: StripScanResult, deg: Int, srcW: Int, srcH: Int): StripScanResult {
+        if (((deg % 360) + 360) % 360 == 0 || res.cardRects.isEmpty()) {
+            return StripScanResult(res.cards, res.cardRects, srcW, srcH)
+        }
+        val mapped = LinkedHashMap<String, Rect>(res.cardRects.size)
+        for ((code, rect) in res.cardRects) {
+            mapped[code] = unrotateRect(rect, res.bmpW, res.bmpH, deg)
+        }
+        return StripScanResult(res.cards, mapped, srcW, srcH)
+    }
+
+    fun recognizeStripWithRectsRotationHint(
+        src: Bitmap,
+        platform: String,
+        maxCards: Int,
+        preferredDeg: Int,
+        allowFallbackRotations: Boolean = true
+    ): Pair<StripScanResult, Int> {
+        val firstBmp = rotateBitmap(src, preferredDeg)
+        val firstRes = try {
+            if (maxCards <= 13 && firstBmp.width > firstBmp.height) {
+                scanHorizontalCardStripWithRects(firstBmp, maxCards)
+            } else {
+                StripScanResult(emptyList(), emptyMap(), firstBmp.width, firstBmp.height)
+            }
+        } finally {
+            if (firstBmp !== src) firstBmp.recycle()
+        }
+        if (firstRes.cards.size >= 9 || !allowFallbackRotations) {
+            return unrotateStripResult(firstRes, preferredDeg, src.width, src.height) to preferredDeg
+        }
+        var bestRes = firstRes
+        var bestDeg = preferredDeg
+        for (deg in intArrayOf(0, 90, 270)) {
+            if (deg == preferredDeg) continue
+            val rotated = rotateBitmap(src, deg)
+            val res = try {
+                if (maxCards <= 13 && rotated.width > rotated.height) {
+                    scanHorizontalCardStripWithRects(rotated, maxCards)
+                } else {
+                    StripScanResult(emptyList(), emptyMap(), rotated.width, rotated.height)
+                }
+            } finally {
+                if (rotated !== src) rotated.recycle()
+            }
+            if (res.cards.size > bestRes.cards.size) {
+                bestRes = res
+                bestDeg = deg
+            }
+            if (bestRes.cards.size >= 9) break
+        }
+        return unrotateStripResult(bestRes, bestDeg, src.width, src.height) to bestDeg
     }
 
     fun recognizeCardsWithRotationHint(
@@ -1717,15 +1874,19 @@ object LocalCardReader {
         return PixelRankMatch(topo, if (topo != null) 0.68f else 0f, topRank, topScore)
     }
 
-    private fun scanHorizontalCardStrip(src: Bitmap, maxCards: Int): List<String> {
+    private fun scanHorizontalCardStrip(src: Bitmap, maxCards: Int): List<String> =
+        scanHorizontalCardStripWithRects(src, maxCards).cards
+
+    private fun scanHorizontalCardStripWithRects(src: Bitmap, maxCards: Int): StripScanResult {
         val sw = src.width
         val sh = src.height
-        if (sw < 320 || sh < 200) return emptyList()
+        val emptyRes = StripScanResult(emptyList(), emptyMap(), sw, sh)
+        if (sw < 320 || sh < 200) return emptyRes
 
         // 1. Find pure-white 13-card strip in the lower half of landscape table (fast bulk read)
         val ySearchStart = (sh * 0.48f).toInt()
         val searchH = sh - ySearchStart
-        if (searchH < 24) return emptyList()
+        if (searchH < 24) return emptyRes
         val lowerPixels = IntArray(sw * searchH)
         src.getPixels(lowerPixels, 0, sw, 0, ySearchStart, sw, searchH)
 
@@ -1777,7 +1938,7 @@ object LocalCardReader {
         }
 
         if (bestStripY0 == -1 || bestStripH < (sh * 0.08f).toInt() || bestStripH > (sh * 0.36f).toInt()) {
-            return emptyList()
+            return emptyRes
         }
 
         val stripY0 = (bestStripY0 - 4).coerceAtLeast(0)
@@ -1831,7 +1992,7 @@ object LocalCardReader {
             }
         }
 
-        if (rawRuns.isEmpty()) return emptyList()
+        if (rawRuns.isEmpty()) return emptyRes
 
         val singleWidths = rawRuns.map { it.last - it.first + 1 }.filter { it in (stripH * 0.42f).toInt()..(stripH * 0.96f).toInt() }.sorted()
         val estCardW = if (singleWidths.size >= 3) {
@@ -1870,10 +2031,11 @@ object LocalCardReader {
             }
         }
 
-        if (cardSlices.size < 10) return emptyList()
+        if (cardSlices.size < 10) return emptyRes
 
         // 3. Extract isolated top-left rank glyph + clipped suit for every card slice
         val slots = mutableListOf<StripSlotMeta?>()
+        val slotTopOffsets = IntArray(cardSlices.size.coerceAtMost(20))
         val rankTargetH = 64
         val rankMaxW = 72
 
@@ -1891,6 +2053,7 @@ object LocalCardReader {
                     break
                 }
             }
+            slotTopOffsets[slots.size] = cardTop
 
             val inset = max(2, (stripH * 0.032f).toInt())
             val cornerW = min((cw * 0.86f).toInt(), (stripH * 0.36f).toInt()).coerceAtLeast(10)
@@ -2128,7 +2291,7 @@ object LocalCardReader {
         val validCount = slots.count { it != null }
         if (validCount < 9) {
             slots.forEach { it?.rankBmp?.recycle() }
-            return emptyList()
+            return emptyRes
         }
 
         // 4. OCR all valid slots together in one clean horizontal 13-slot banner (~25ms)
@@ -2321,9 +2484,19 @@ object LocalCardReader {
             meta?.rankBmp?.recycle()
         }
 
-        val finalList = finalBySlot.filterNotNull()
-        if (finalList.size < 9) return emptyList()
-        return finalList.take(maxCards)
+        val rectMap = LinkedHashMap<String, Rect>()
+        val finalList = ArrayList<String>(13)
+        for (i in finalBySlot.indices) {
+            val code = finalBySlot[i] ?: continue
+            if (finalList.size >= maxCards) break
+            finalList.add(code)
+            val sl = cardSlices[i]
+            val cardTopAbs = (stripY0 + slotTopOffsets[i]).coerceIn(0, sh - 1)
+            val cardBotAbs = stripY1.coerceIn(cardTopAbs + 4, sh)
+            rectMap[code] = Rect(sl.first, cardTopAbs, sl.last, cardBotAbs)
+        }
+        if (finalList.size < 9) return emptyRes
+        return StripScanResult(finalList, rectMap, sw, sh)
     }
 
     private fun extractTokensFromText(text: Text): List<Pair<String, Rect>> {
@@ -2792,6 +2965,96 @@ object LocalCardReader {
     }
 }
 
+class CapsaAutoTapService : AccessibilityService() {
+
+    companion object {
+        @Volatile
+        var instance: CapsaAutoTapService? = null
+            private set
+
+        @Volatile
+        var lastError: String = ""
+            private set
+
+        fun isReady(): Boolean = instance != null
+
+        fun tap(x: Float, y: Float, durationMs: Long = 95L): Boolean {
+            val svc = instance ?: run {
+                lastError = "Layanan Aksesibilitas belum aktif"
+                return false
+            }
+            return svc.performTap(x, y, durationMs)
+        }
+    }
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    override fun onServiceConnected() {
+        super.onServiceConnected()
+        instance = this
+        lastError = ""
+    }
+
+    override fun onAccessibilityEvent(event: AccessibilityEvent?) {
+    }
+
+    override fun onInterrupt() {
+    }
+
+    override fun onDestroy() {
+        if (instance === this) {
+            instance = null
+        }
+        super.onDestroy()
+    }
+
+    fun performTap(x: Float, y: Float, durationMs: Long = 95L): Boolean {
+        val sx = x.coerceAtLeast(4f)
+        val sy = y.coerceAtLeast(4f)
+        val path = Path().apply { moveTo(sx, sy) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, durationMs.coerceIn(60L, 220L))
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        val latch = CountDownLatch(1)
+        var ok = false
+        val dispatchBlock = Runnable {
+            try {
+                val started = dispatchGesture(gesture, object : GestureResultCallback() {
+                    override fun onCompleted(gestureDescription: GestureDescription?) {
+                        ok = true
+                        lastError = ""
+                        latch.countDown()
+                    }
+
+                    override fun onCancelled(gestureDescription: GestureDescription?) {
+                        ok = false
+                        lastError = "onCancelled"
+                        latch.countDown()
+                    }
+                }, mainHandler)
+                if (!started) {
+                    lastError = "dispatchGesture=false"
+                    latch.countDown()
+                }
+            } catch (e: Exception) {
+                lastError = e.message ?: "dispatchException"
+                latch.countDown()
+            }
+        }
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            dispatchBlock.run()
+        } else {
+            mainHandler.post(dispatchBlock)
+        }
+        try {
+            if (!latch.await(900L, TimeUnit.MILLISECONDS)) {
+                lastError = "timeout"
+            }
+        } catch (_: InterruptedException) {
+        }
+        return ok
+    }
+}
+
 class ScreenScanService : Service() {
 
     companion object {
@@ -2810,6 +3073,7 @@ class ScreenScanService : Service() {
         const val EXTRA_SERVER_URL = "server_url"
         const val EXTRA_SCAN_ENGINE = "scan_engine"
         const val EXTRA_TRIGGER_MODE = "trigger_mode"
+        const val EXTRA_AUTO_SUSUN = "auto_susun"
         const val EXTRA_STATUS_MSG = "status_msg"
 
         private const val CHANNEL_ID = "capsa_screen_scan"
@@ -2828,11 +3092,15 @@ class ScreenScanService : Service() {
     private var platform = "auto"
     private var scanEngine = "local"
     @Volatile private var triggerMode = "display"
+    @Volatile private var autoSusunEnabled = true
+    @Volatile private var susunTapDelayMs = 220L
 
     private var capWidth = 720
     private var capHeight = 1280
     private var lastDisplayW = 0
     private var lastDisplayH = 0
+    @Volatile private var realDisplayW = 720
+    @Volatile private var realDisplayH = 1280
     private var prevThumb: IntArray? = null
     private var lastScanAt = 0L
     private var lastCardsCount = 0
@@ -2843,6 +3111,7 @@ class ScreenScanService : Service() {
     @Volatile private var roundLocked = false
     private val roundGeneration = AtomicInteger(0)
     @Volatile private var lastSyncedFullCards: List<String> = emptyList()
+    @Volatile private var lastScannedCardScreenPts: Map<String, Pair<Float, Float>> = emptyMap()
     @Volatile private var pendingRetryCards: List<String>? = null
     @Volatile private var pendingRetryKeepFull: Boolean = true
     @Volatile private var pendingRetryGen: Int = 0
@@ -2854,8 +3123,13 @@ class ScreenScanService : Service() {
     @Volatile private var lastKnownIndukSeq = -1
     @Volatile private var lastKnownStrategyRev = ""
     @Volatile private var currentKingSlot = ""
+    @Volatile private var currentStrategyMode = "normal"
     @Volatile private var latestStrategyJson: JSONObject? = null
+    @Volatile private var lastAutoSusunKey = ""
+    @Volatile private var lastAutoSusunDone = false
+    @Volatile private var lastAutoSusunStatus = ""
     private val isScanning = AtomicBoolean(false)
+    private val isAutoArranging = AtomicBoolean(false)
     @Volatile private var isPausedByUser = false
 
     private var windowManager: WindowManager? = null
@@ -2868,6 +3142,7 @@ class ScreenScanService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val triggerExecutor = Executors.newSingleThreadExecutor()
+    private val autoSusunExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var triggerPollingActive = false
     private var pollRunnable: Runnable? = null
 
@@ -2901,17 +3176,20 @@ class ScreenScanService : Service() {
                         if (cached != null) {
                             showStrategyPanel(cached)
                         }
-                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true) }
+                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
                     }
                 }
                 return START_STICKY
             }
             ACTION_START -> {
+                val prefs = getSharedPreferences("capsa_prefs", MODE_PRIVATE)
                 roomCode = intent.getStringExtra(EXTRA_ROOM_CODE) ?: "5396"
                 slot = intent.getStringExtra(EXTRA_SLOT) ?: "p1"
                 platform = intent.getStringExtra(EXTRA_PLATFORM) ?: "auto"
                 scanEngine = intent.getStringExtra(EXTRA_SCAN_ENGINE) ?: "local"
                 triggerMode = intent.getStringExtra(EXTRA_TRIGGER_MODE) ?: "display"
+                autoSusunEnabled = intent.getBooleanExtra(EXTRA_AUTO_SUSUN, prefs.getBoolean("autoSusun", true))
+                susunTapDelayMs = prefs.getLong("susunTapDelayMs", 220L).coerceIn(110L, 600L)
                 baseUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: DEFAULT_BASE_URL).trimEnd('/')
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -3039,7 +3317,7 @@ class ScreenScanService : Service() {
                                         removeStrategyPanelImmediate()
                                     } else {
                                         latestStrategyJson?.let { showStrategyPanel(it) }
-                                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true) }
+                                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
                                     }
                                 } else {
                                     isPausedByUser = false
@@ -3074,6 +3352,7 @@ class ScreenScanService : Service() {
         val bg = coinBgDrawable ?: return
         val isKing = currentKingSlot.equals(slot, ignoreCase = true)
         val hasInduk = latestStrategyJson?.optBoolean("hasInduk", false) == true
+        val arranging = isAutoArranging.get()
         val applyUi = {
             when {
                 isPausedByUser -> {
@@ -3081,15 +3360,30 @@ class ScreenScanService : Service() {
                     bg.setColor(Color.parseColor("#475569"))
                     bg.setStroke(dp(2), Color.parseColor("#CBD5E1"))
                 }
+                arranging -> {
+                    coin.text = "${slot.uppercase()}\nTAP.."
+                    bg.setColor(Color.parseColor("#7C3AED"))
+                    bg.setStroke(dp(2), Color.parseColor("#DDD6FE"))
+                }
                 pendingSync && cardCount >= 13 -> {
                     coin.text = "${slot.uppercase()}\n13..."
                     bg.setColor(Color.parseColor("#D97706"))
                     bg.setStroke(dp(2), Color.parseColor("#FDE68A"))
                 }
+                isKing && cardCount >= 13 && lastAutoSusunDone -> {
+                    coin.text = "RAJA\nOK"
+                    bg.setColor(Color.parseColor("#B45309"))
+                    bg.setStroke(dp(2), Color.parseColor("#FDE047"))
+                }
                 isKing && cardCount >= 13 -> {
                     coin.text = "RAJA\n${slot.uppercase()}"
                     bg.setColor(Color.parseColor("#B45309"))
                     bg.setStroke(dp(2), Color.parseColor("#FDE047"))
+                }
+                hasInduk && cardCount >= 13 && lastAutoSusunDone -> {
+                    coin.text = "${slot.uppercase()}\nOK!"
+                    bg.setColor(Color.parseColor("#047857"))
+                    bg.setStroke(dp(2), Color.parseColor("#6EE7B7"))
                 }
                 hasInduk && cardCount >= 13 -> {
                     coin.text = "${slot.uppercase()}\nSUSUN"
@@ -3200,11 +3494,14 @@ class ScreenScanService : Service() {
 
                 val strat = data.optJSONObject("strategy")
                 val autoSusun = data.optJSONObject("autoSusun")
+                val stratMode = strat?.optString("strategyMode", data.optString("strategyMode", "normal")) ?: "normal"
+                val isKelilingMode = stratMode == "keliling"
                 val kingSlot = strat?.optString("kingSlot", "").orEmpty()
                 val isKing = kingSlot.equals(slot, ignoreCase = true)
                 val kingReason = strat?.optString("kingReason", "").orEmpty()
                 val myPlayer = strat?.optJSONObject("players")?.optJSONObject(slot)
                 val indukObj = strat?.optJSONObject("induk")
+                val iSeq = data.optInt("indukSeq", lastKnownIndukSeq)
 
                 val panelBg = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
@@ -3226,14 +3523,15 @@ class ScreenScanService : Service() {
                     setPadding(dp(2), dp(2), dp(2), dp(6))
                 }
 
+                val modeTag = if (isKelilingMode) "KELILING" else "NORMAL"
                 val titleTv = TextView(this).apply {
                     text = when {
-                        isKing -> "RAJA: KAMU (${slot.uppercase()})"
-                        kingSlot.isNotEmpty() -> "RAJA: ${kingSlot.uppercase()} · Kamu ${slot.uppercase()}"
-                        else -> "SUSUN OTOMATIS ${slot.uppercase()}"
+                        isKing -> "RAJA ($modeTag): ${slot.uppercase()}"
+                        kingSlot.isNotEmpty() -> "RAJA: ${kingSlot.uppercase()} · ${slot.uppercase()} ($modeTag)"
+                        else -> "SUSUN ${slot.uppercase()} ($modeTag)"
                     }
                     setTextColor(Color.parseColor(if (isKing) "#FDE047" else "#6EE7B7"))
-                    textSize = 13f
+                    textSize = 12.5f
                     setTypeface(null, Typeface.BOLD)
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                 }
@@ -3250,7 +3548,7 @@ class ScreenScanService : Service() {
                         setColor(Color.parseColor("#1E293B"))
                     }
                     setOnClickListener {
-                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true) }
+                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
                     }
                 }
                 header.addView(btnRefresh)
@@ -3277,7 +3575,7 @@ class ScreenScanService : Service() {
                 container.addView(header)
 
                 val dm = resources.displayMetrics
-                val maxScrollH = (dm.heightPixels * 0.54f).toInt().coerceAtLeast(dp(220))
+                val maxScrollH = (dm.heightPixels * 0.56f).toInt().coerceAtLeast(dp(230))
                 val scroll = object : ScrollView(this) {
                     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
                         val capped = MeasureSpec.makeMeasureSpec(maxScrollH, MeasureSpec.AT_MOST)
@@ -3353,6 +3651,151 @@ class ScreenScanService : Service() {
                     parent.addView(cardsTv)
                 }
 
+                // Auto-Susun control card (Berhenti sebelum Konfirmasi)
+                val autoCtrlBox = addSectionCard(
+                    if (CapsaAutoTapService.isReady()) "#0EA5E9" else "#EF4444",
+                    "#0B1822"
+                )
+                val accReady = CapsaAutoTapService.isReady()
+                val speedText = when {
+                    susunTapDelayMs <= 160L -> "Cepat (140ms)"
+                    susunTapDelayMs >= 300L -> "Lambat (340ms)"
+                    else -> "Normal (220ms)"
+                }
+                autoCtrlBox.addView(TextView(this).apply {
+                    text = if (!accReady) {
+                        "AUTO-SUSUN 13 KARTU: Aksesibilitas BELUM AKTIF"
+                    } else {
+                        "AUTO-SUSUN 13 KARTU: ${if (autoSusunEnabled) "ON" else "OFF"} · Speed: $speedText (Stop sblm Konfirmasi)"
+                    }
+                    setTextColor(Color.parseColor(if (accReady) "#7DD3FC" else "#FDA4AF"))
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                })
+                if (lastAutoSusunStatus.isNotEmpty()) {
+                    autoCtrlBox.addView(TextView(this).apply {
+                        text = lastAutoSusunStatus
+                        setTextColor(Color.parseColor("#A7F3D0"))
+                        textSize = 10.5f
+                        val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                        lp.topMargin = dp(2)
+                        layoutParams = lp
+                    })
+                }
+
+                val ctrlBtns = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    lp.topMargin = dp(6)
+                    layoutParams = lp
+                }
+                if (accReady && myPlayer != null) {
+                    val bArr = cardArrayToList(myPlayer.optJSONArray("bottom"))
+                    val mArr = cardArrayToList(myPlayer.optJSONArray("middle"))
+                    val tArr = cardArrayToList(myPlayer.optJSONArray("top"))
+                    if (bArr.size == 5 && mArr.size == 5 && tArr.size == 3) {
+                        ctrlBtns.addView(TextView(this).apply {
+                            text = "Susun 13 Kartu Skrg"
+                            setTextColor(Color.parseColor("#052E16"))
+                            textSize = 11f
+                            setTypeface(null, Typeface.BOLD)
+                            setPadding(dp(9), dp(5), dp(9), dp(5))
+                            background = GradientDrawable().apply {
+                                cornerRadius = dp(7).toFloat()
+                                setColor(Color.parseColor("#10B981"))
+                            }
+                            val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                            lp.marginEnd = dp(6)
+                            layoutParams = lp
+                            gravity = Gravity.CENTER
+                            setOnClickListener {
+                                val key = "${roundGeneration.get()}:$iSeq:$stratMode:${(bArr + mArr + tArr).joinToString(",")}"
+                                removeStrategyPanelImmediate()
+                                autoSusunExecutor.execute {
+                                    runAutoSusunSequence(bArr, mArr, tArr, key, manualTrigger = true)
+                                }
+                            }
+                        })
+                    }
+                } else if (!accReady) {
+                    ctrlBtns.addView(TextView(this).apply {
+                        text = "Aktifkan Aksesibilitas"
+                        setTextColor(Color.parseColor("#082F49"))
+                        textSize = 11f
+                        setTypeface(null, Typeface.BOLD)
+                        setPadding(dp(9), dp(5), dp(9), dp(5))
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(7).toFloat()
+                            setColor(Color.parseColor("#38BDF8"))
+                        }
+                        val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        lp.marginEnd = dp(6)
+                        layoutParams = lp
+                        gravity = Gravity.CENTER
+                        setOnClickListener {
+                            try {
+                                val accIntent = Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS).apply {
+                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                }
+                                startActivity(accIntent)
+                            } catch (_: Exception) {
+                            }
+                        }
+                    })
+                }
+                ctrlBtns.addView(TextView(this).apply {
+                    text = if (autoSusunEnabled) "Auto: ON" else "Auto: OFF"
+                    setTextColor(Color.WHITE)
+                    textSize = 11f
+                    setTypeface(null, Typeface.BOLD)
+                    setPadding(dp(10), dp(5), dp(10), dp(5))
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(7).toFloat()
+                        setColor(Color.parseColor(if (autoSusunEnabled) "#0284C7" else "#475569"))
+                    }
+                    setOnClickListener {
+                        autoSusunEnabled = !autoSusunEnabled
+                        getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit()
+                            .putBoolean("autoSusun", autoSusunEnabled)
+                            .apply()
+                        showStrategyPanel(data)
+                    }
+                })
+                autoCtrlBox.addView(ctrlBtns)
+
+                val speedRow = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    val lp = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                    lp.topMargin = dp(5)
+                    layoutParams = lp
+                }
+                for ((lbl, ms) in listOf("Cepat 140ms" to 140L, "Normal 220ms" to 220L, "Lambat 340ms" to 340L)) {
+                    val active = susunTapDelayMs == ms
+                    speedRow.addView(TextView(this).apply {
+                        text = lbl
+                        setTextColor(Color.parseColor(if (active) "#052E16" else "#CBD5E1"))
+                        textSize = 10f
+                        setTypeface(null, Typeface.BOLD)
+                        setPadding(dp(6), dp(4), dp(6), dp(4))
+                        gravity = Gravity.CENTER
+                        background = GradientDrawable().apply {
+                            cornerRadius = dp(6).toFloat()
+                            setColor(Color.parseColor(if (active) "#34D399" else "#1E293B"))
+                        }
+                        val lp = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                        lp.marginEnd = dp(4)
+                        layoutParams = lp
+                        setOnClickListener {
+                            susunTapDelayMs = ms
+                            getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit()
+                                .putLong("susunTapDelayMs", ms)
+                                .apply()
+                            showStrategyPanel(data)
+                        }
+                    })
+                }
+                autoCtrlBox.addView(speedRow)
+
                 if (strat != null) {
                     if (kingReason.isNotEmpty()) {
                         val banner = addSectionCard(
@@ -3360,9 +3803,10 @@ class ScreenScanService : Service() {
                             if (isKing) "#3B2F0B" else "#13201B"
                         )
                         banner.addView(TextView(this).apply {
-                            text = kingReason
+                            val modeBanner = if (isKelilingMode) "[MODE RAJA TEMBAK KELILING]\n" else "[MODE NORMAL V3.8]\n"
+                            text = modeBanner + kingReason
                             setTextColor(Color.parseColor(if (isKing) "#FEF08A" else "#E2E8F0"))
-                            textSize = 11.5f
+                            textSize = 11f
                             setTypeface(null, Typeface.BOLD)
                         })
                     }
@@ -3372,7 +3816,16 @@ class ScreenScanService : Service() {
                         myBox.addView(TextView(this).apply {
                             val sp = myPlayer.optString("specialHand", "")
                             val sum = myPlayer.optString("summary", "")
+                            val kelRole = myPlayer.optString("kelilingRole", "")
+                            val setorOk = myPlayer.optBoolean("losesToKing3Zero", false)
+                            val roleLabel = when {
+                                isKelilingMode && (kelRole == "king" || isKing) -> " · RAJA KELILING"
+                                isKelilingMode && setorOk -> " · PENDAMPING (Setor 3-0)"
+                                isKelilingMode -> " · PENDAMPING"
+                                else -> ""
+                            }
                             text = "SUSUNAN ${slot.uppercase()} (LAWAN INDUK)" +
+                                roleLabel +
                                 (if (sp.isNotEmpty()) " · $sp" else "") +
                                 (if (sum.isNotEmpty()) "\n$sum" else "")
                             setTextColor(Color.parseColor("#6EE7B7"))
@@ -3579,7 +4032,11 @@ class ScreenScanService : Service() {
         }
     }
 
-    private fun fetchAndShowStrategy(openPanel: Boolean, onlyIfInduk: Boolean = false) {
+    private fun fetchAndShowStrategy(
+        openPanel: Boolean,
+        onlyIfInduk: Boolean = false,
+        userRequestedPanel: Boolean = false
+    ) {
         try {
             val conn = (URL("$baseUrl/api/room/$roomCode/strategy?slot=$slot").openConnection() as HttpURLConnection).apply {
                 requestMethod = "GET"
@@ -3596,24 +4053,58 @@ class ScreenScanService : Service() {
                 val txt = conn.inputStream.bufferedReader().use { it.readText() }
                 val obj = JSONObject(txt)
                 val hasInduk = obj.optBoolean("hasInduk", false)
+                val iSeq = obj.optInt("indukSeq", lastKnownIndukSeq)
+                val stratMode = obj.optString("strategyMode", "normal")
+                currentStrategyMode = stratMode
                 val strat = obj.optJSONObject("strategy")
                 val king = strat?.optString("kingSlot", "").orEmpty()
                 currentKingSlot = king
                 latestStrategyJson = obj
                 updateFloatingCoin(lastCardsCount)
-                if (hasInduk && king.isNotEmpty()) {
+
+                val myPlayer = strat?.optJSONObject("players")?.optJSONObject(slot)
+                val bArr = cardArrayToList(myPlayer?.optJSONArray("bottom"))
+                val mArr = cardArrayToList(myPlayer?.optJSONArray("middle"))
+                val tArr = cardArrayToList(myPlayer?.optJSONArray("top"))
+                val has13Plan = hasInduk && myPlayer != null && bArr.size == 5 && mArr.size == 5 && tArr.size == 3
+                val autoKey = if (has13Plan) {
+                    "${roundGeneration.get()}:$iSeq:$stratMode:${(bArr + mArr + tArr).joinToString(",")}"
+                } else ""
+
+                val canAutoRun = has13Plan &&
+                    autoSusunEnabled &&
+                    CapsaAutoTapService.isReady() &&
+                    !isPausedByUser &&
+                    lastCardsCount >= 13 &&
+                    autoKey != lastAutoSusunKey
+
+                if (hasInduk && king.isNotEmpty() && !canAutoRun) {
                     mainHandler.post {
+                        val modeLabel = if (stratMode == "keliling") "Keliling" else "Normal"
                         val msg = if (king.equals(slot, ignoreCase = true)) {
-                            "KAMU JADI RAJA (${slot.uppercase()})! Lihat panel susunan."
+                            "KAMU JADI RAJA ($modeLabel · ${slot.uppercase()})!"
                         } else {
-                            "Induk disusun · RAJA: ${king.uppercase()}"
+                            "Induk disusun ($modeLabel) · RAJA: ${king.uppercase()}"
                         }
                         updateStatus(msg)
                     }
                 } else if (!hasInduk && onlyIfInduk) {
                     mainHandler.post { removeStrategyPanelImmediate() }
                 }
-                if (openPanel && (!onlyIfInduk || hasInduk)) {
+
+                if (canAutoRun) {
+                    lastAutoSusunKey = autoKey
+                    lastAutoSusunDone = false
+                    autoSusunExecutor.execute {
+                        val arrangedOk = runAutoSusunSequence(bArr, mArr, tArr, autoKey, manualTrigger = false)
+                        if (!arrangedOk && openPanel) {
+                            showStrategyPanel(obj)
+                        }
+                    }
+                    if (userRequestedPanel) {
+                        showStrategyPanel(obj)
+                    }
+                } else if (openPanel && (!onlyIfInduk || hasInduk)) {
                     showStrategyPanel(obj)
                 }
             }
@@ -3677,6 +4168,19 @@ class ScreenScanService : Service() {
         })
     }
 
+    private fun getRealScreenTriple(): Triple<Int, Int, Int> {
+        val dm = DisplayMetrics()
+        val wm = getSystemService(WINDOW_SERVICE) as WindowManager
+        @Suppress("DEPRECATION")
+        wm.defaultDisplay.getRealMetrics(dm)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val b = wm.maximumWindowMetrics.bounds
+            Triple(b.width().coerceAtLeast(360), b.height().coerceAtLeast(360), dm.densityDpi)
+        } else {
+            Triple(dm.widthPixels.coerceAtLeast(360), dm.heightPixels.coerceAtLeast(360), dm.densityDpi)
+        }
+    }
+
     private fun getRealDisplayMetrics(): DisplayMetrics {
         val dm = DisplayMetrics()
         val wm = getSystemService(WINDOW_SERVICE) as WindowManager
@@ -3686,18 +4190,202 @@ class ScreenScanService : Service() {
     }
 
     private fun computeScaledSize(): Pair<Int, Int> {
-        val metrics = getRealDisplayMetrics()
-        lastDisplayW = metrics.widthPixels
-        lastDisplayH = metrics.heightPixels
-        val scale = minOf(1f, 1920f / maxOf(metrics.widthPixels, metrics.heightPixels).toFloat())
-        val w = ((metrics.widthPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
-        val h = ((metrics.heightPixels * scale).toInt().coerceAtLeast(360)) and 1.inv()
+        val (sw, sh, _) = getRealScreenTriple()
+        lastDisplayW = sw
+        lastDisplayH = sh
+        realDisplayW = sw
+        realDisplayH = sh
+        val scale = minOf(1f, 1920f / maxOf(sw, sh).toFloat())
+        val w = ((sw * scale).toInt().coerceAtLeast(360)) and 1.inv()
+        val h = ((sh * scale).toInt().coerceAtLeast(360)) and 1.inv()
         return w to h
     }
 
+    private fun toScreenTapPoint(bx: Int, by: Int, srcW: Int, srcH: Int): Pair<Float, Float> {
+        val tx = (bx.toFloat() * realDisplayW.toFloat() / max(1, srcW).toFloat())
+            .coerceIn(6f, (realDisplayW - 6).toFloat())
+        val ty = (by.toFloat() * realDisplayH.toFloat() / max(1, srcH).toFloat())
+            .coerceIn(6f, (realDisplayH - 6).toFloat())
+        return tx to ty
+    }
+
+    private fun showTapDot(tx: Float, ty: Float, colorHex: String) {
+        if (!Settings.canDrawOverlays(this)) return
+        mainHandler.post {
+            try {
+                val wm = windowManager ?: getSystemService(WINDOW_SERVICE) as WindowManager
+                val sz = dp(22)
+                val dot = View(this).apply {
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.OVAL
+                        setColor(Color.parseColor(colorHex))
+                        setStroke(dp(2), Color.WHITE)
+                    }
+                }
+                val lp = WindowManager.LayoutParams(
+                    sz,
+                    sz,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                        WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                        WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                    PixelFormat.TRANSLUCENT
+                ).apply {
+                    gravity = Gravity.TOP or Gravity.START
+                    x = (tx - sz / 2f).toInt()
+                    y = (ty - sz / 2f).toInt()
+                }
+                wm.addView(dot, lp)
+                mainHandler.postDelayed({
+                    try { wm.removeView(dot) } catch (_: Exception) {}
+                }, 420L)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    private fun runAutoSusunSequence(
+        bottom: List<String>,
+        middle: List<String>,
+        top: List<String>,
+        autoKey: String,
+        manualTrigger: Boolean
+    ): Boolean {
+        if (bottom.size != 5 || middle.size != 5 || top.size != 3) return false
+        if (!CapsaAutoTapService.isReady()) {
+            lastAutoSusunStatus = "Aksesibilitas Auto-Susun belum aktif"
+            return false
+        }
+        if (!isAutoArranging.compareAndSet(false, true)) return false
+        val expectedGen = roundGeneration.get()
+        updateFloatingCoin(lastCardsCount)
+
+        try {
+            if (!manualTrigger) {
+                Thread.sleep(220L)
+            } else {
+                Thread.sleep(100L)
+            }
+            if (roundGeneration.get() != expectedGen || isPausedByUser) return false
+
+            syncDisplayRotationSize()
+            val liveBmp = acquireFrameOrCached(useCacheIfEmpty = true)
+            val liveScreenPts = HashMap<String, Pair<Float, Float>>(13)
+            var liveStripCount = 0
+            if (liveBmp != null) {
+                try {
+                    val (liveRes, usedDeg) = LocalCardReader.recognizeStripWithRectsRotationHint(
+                        liveBmp,
+                        platform,
+                        13,
+                        preferredRotationDeg,
+                        allowFallbackRotations = !rotationLocked
+                    )
+                    liveStripCount = liveRes.cards.size
+                    if (liveRes.cards.size >= 9) {
+                        preferredRotationDeg = usedDeg
+                        rotationLocked = true
+                    }
+                    for ((code, rect) in liveRes.cardRects) {
+                        liveScreenPts[code] = toScreenTapPoint(
+                            rect.centerX(),
+                            rect.centerY(),
+                            liveRes.bmpW,
+                            liveRes.bmpH
+                        )
+                    }
+                } finally {
+                    liveBmp.recycle()
+                }
+            }
+
+            if (liveStripCount < 10) {
+                lastAutoSusunStatus = if (manualTrigger) {
+                    "Pastikan 13 kartu masih di strip bawah (tekan Reset di meja dulu)"
+                } else {
+                    "Dilewati: kartu bawah tinggal $liveStripCount/13"
+                }
+                mainHandler.post {
+                    updateStatus(lastAutoSusunStatus)
+                    if (manualTrigger) {
+                        Toast.makeText(this, lastAutoSusunStatus, Toast.LENGTH_LONG).show()
+                    }
+                }
+                return false
+            }
+
+            val cachedPts = lastScannedCardScreenPts
+            val tapOrder = bottom + middle + top
+            val resolvedPts = ArrayList<Pair<Float, Float>>(13)
+            val missingCodes = ArrayList<String>()
+            for (code in tapOrder) {
+                val pt = liveScreenPts[code] ?: cachedPts[code]
+                if (pt != null) {
+                    resolvedPts.add(pt)
+                } else {
+                    missingCodes.add(code)
+                }
+            }
+
+            if (resolvedPts.size != 13) {
+                lastAutoSusunStatus = "Koordinat kurang (${resolvedPts.size}/13 · kurang ${missingCodes.joinToString(",")})"
+                mainHandler.post {
+                    updateStatus(lastAutoSusunStatus)
+                    if (manualTrigger) {
+                        Toast.makeText(this, lastAutoSusunStatus, Toast.LENGTH_LONG).show()
+                    }
+                }
+                return false
+            }
+
+            // Hide floating panel so nothing obstructs bottom strip or 13-slot board while tapping
+            mainHandler.post { removeStrategyPanelImmediate() }
+            Thread.sleep(70L)
+
+            val delayMs = susunTapDelayMs.coerceIn(110L, 600L)
+            for (idx in resolvedPts.indices) {
+                if (roundGeneration.get() != expectedGen || isPausedByUser || !CapsaAutoTapService.isReady()) {
+                    lastAutoSusunStatus = "Auto-Susun dihentikan di kartu #${idx + 1}"
+                    return false
+                }
+                val (tx, ty) = resolvedPts[idx]
+                val dotColor = when {
+                    idx < 5 -> "#FACC15"
+                    idx < 10 -> "#38BDF8"
+                    else -> "#34D399"
+                }
+                showTapDot(tx, ty, dotColor)
+                CapsaAutoTapService.tap(tx, ty, durationMs = 95L)
+                if (idx < resolvedPts.size - 1) {
+                    Thread.sleep(delayMs)
+                }
+            }
+
+            // STOP HERE — NEVER auto-tap Konfirmasi so user can inspect and confirm manually!
+            lastAutoSusunKey = autoKey
+            lastAutoSusunDone = true
+            lastAutoSusunStatus = "Selesai susun 13 kartu (5 Bawah · 5 Tengah · 3 Atas) — cek & tekan Konfirmasi sendiri!"
+            mainHandler.post {
+                updateStatus(lastAutoSusunStatus)
+                Toast.makeText(
+                    this,
+                    "13 kartu tersusun! Cek dulu lalu tekan Konfirmasi sendiri.",
+                    Toast.LENGTH_LONG
+                ).show()
+            }
+            return true
+        } catch (e: Exception) {
+            lastAutoSusunStatus = "Gagal Auto-Susun: ${e.message ?: "Error"}"
+            return false
+        } finally {
+            isAutoArranging.set(false)
+            updateFloatingCoin(lastCardsCount)
+        }
+    }
+
     private fun syncDisplayRotationSize() {
-        val metrics = getRealDisplayMetrics()
-        if (metrics.widthPixels == lastDisplayW && metrics.heightPixels == lastDisplayH) return
+        val (sw, sh, dpi) = getRealScreenTriple()
+        if (sw == lastDisplayW && sh == lastDisplayH) return
         val vd = virtualDisplay ?: return
         synchronized(captureLock) {
             val (w, h) = computeScaledSize()
@@ -3707,7 +4395,7 @@ class ScreenScanService : Service() {
             val newReader = ImageReader.newInstance(capWidth, capHeight, PixelFormat.RGBA_8888, 2)
             imageReader = newReader
             vd.setSurface(newReader.surface)
-            vd.resize(capWidth, capHeight, metrics.densityDpi)
+            vd.resize(capWidth, capHeight, dpi)
             oldReader?.close()
             prevThumb = null
             preferredRotationDeg = 0
@@ -3794,6 +4482,10 @@ class ScreenScanService : Service() {
                             lastKnownStrategyRev = sRev
                             currentKingSlot = ""
                             latestStrategyJson = null
+                            lastAutoSusunKey = ""
+                            lastAutoSusunDone = false
+                            lastAutoSusunStatus = ""
+                            lastScannedCardScreenPts = emptyMap()
                             roundGeneration.incrementAndGet()
                             roundLocked = false
                             rotationLocked = false
@@ -3825,6 +4517,9 @@ class ScreenScanService : Service() {
                             lastKnownStrategyRev = sRev
                             currentKingSlot = ""
                             latestStrategyJson = null
+                            lastAutoSusunKey = ""
+                            lastAutoSusunDone = false
+                            lastAutoSusunStatus = ""
                             updateFloatingCoin(lastCardsCount)
                             mainHandler.post { removeStrategyPanelImmediate() }
                         }
@@ -3902,12 +4597,12 @@ class ScreenScanService : Service() {
                 if (triggerMode == "auto") {
                     val stepMs = if (scanEngine == "local") 220L else 500L
                     val minGap = if (scanEngine == "local") 160L else 3800L
-                    if (!isPausedByUser && !isScanning.get() && System.currentTimeMillis() - lastScanAt >= minGap) {
+                    if (!isPausedByUser && !isScanning.get() && !isAutoArranging.get() && System.currentTimeMillis() - lastScanAt >= minGap) {
                         checkFrameChange()
                     }
                     mainHandler.postDelayed(this, stepMs)
                 } else {
-                    if (!isScanning.get()) {
+                    if (!isScanning.get() && !isAutoArranging.get()) {
                         refreshCachedScreenFrame()
                     }
                     mainHandler.postDelayed(this, 350L)
@@ -3973,6 +4668,7 @@ class ScreenScanService : Service() {
     }
 
     private fun checkFrameChange() {
+        if (isAutoArranging.get()) return
         val fresh = acquireLatestBitmap()
         if (fresh != null) {
             synchronized(captureLock) {
@@ -4015,6 +4711,10 @@ class ScreenScanService : Service() {
                 lastCardsCount = 0
                 lastSentSignature = ""
                 lastSyncedFullCards = emptyList()
+                lastScannedCardScreenPts = emptyMap()
+                lastAutoSusunKey = ""
+                lastAutoSusunDone = false
+                lastAutoSusunStatus = ""
                 pendingRetryCards = null
                 updateFloatingCoin(0)
             }
@@ -4071,25 +4771,34 @@ class ScreenScanService : Service() {
                         val now = System.currentTimeMillis()
                         val allowAltRot = !rotationLocked && (force || manualTap || now - lastAltRotTryAt >= 1600L)
                         if (allowAltRot) lastAltRotTryAt = now
-                        val (res, usedDeg) = LocalCardReader.recognizeCardsWithRotationHint(
+                        val (stripRes, usedDeg) = LocalCardReader.recognizeStripWithRectsRotationHint(
                             bmp,
                             platform,
                             13,
                             preferredRotationDeg,
-                            allowFallbackRotations = allowAltRot,
-                            stripOnly = true
+                            allowFallbackRotations = allowAltRot
                         )
-                        if (res.size >= 9) {
+                        if (stripRes.cards.size >= 9) {
                             preferredRotationDeg = usedDeg
                             rotationLocked = true
                             emptyScanStreak = 0
+                            val pts = HashMap<String, Pair<Float, Float>>(stripRes.cardRects.size)
+                            for ((code, rect) in stripRes.cardRects) {
+                                pts[code] = toScreenTapPoint(
+                                    rect.centerX(),
+                                    rect.centerY(),
+                                    stripRes.bmpW,
+                                    stripRes.bmpH
+                                )
+                            }
+                            lastScannedCardScreenPts = pts
                         } else {
                             emptyScanStreak += 1
                             if (emptyScanStreak >= 2) {
                                 rotationLocked = false
                             }
                         }
-                        res
+                        stripRes.cards
                     } finally {
                         bmp.recycle()
                     }
@@ -4293,8 +5002,13 @@ class ScreenScanService : Service() {
         roundGeneration.incrementAndGet()
         pendingRetryCards = null
         lastSyncedFullCards = emptyList()
+        lastScannedCardScreenPts = emptyMap()
         currentKingSlot = ""
+        currentStrategyMode = "normal"
         latestStrategyJson = null
+        lastAutoSusunKey = ""
+        lastAutoSusunDone = false
+        lastAutoSusunStatus = ""
         pollRunnable?.let { mainHandler.removeCallbacks(it) }
         pollRunnable = null
         mainHandler.post {
@@ -4316,6 +5030,7 @@ class ScreenScanService : Service() {
     override fun onDestroy() {
         cleanup()
         triggerExecutor.shutdownNow()
+        autoSusunExecutor.shutdownNow()
         worker.shutdownNow()
         super.onDestroy()
     }
