@@ -3216,6 +3216,7 @@ class ScreenScanService : Service() {
     @Volatile private var lastSeriPollAt = 0L
     @Volatile private var lastSeriResyncAt = 0L
     @Volatile private var lastSeriFullCount = 0
+    @Volatile private var lastStripReadCount = 0
     @Volatile private var lastSeriExactZero = false
     @Volatile private var lastSeriResultSummary = ""
     @Volatile private var lastSeriHttpCode = 0
@@ -3242,6 +3243,7 @@ class ScreenScanService : Service() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private val worker = Executors.newSingleThreadExecutor()
     private val triggerExecutor = Executors.newSingleThreadExecutor()
+    private val seriIoExecutor = Executors.newFixedThreadPool(2)
     private val autoSusunExecutor = Executors.newSingleThreadExecutor()
     @Volatile private var triggerPollingActive = false
     private var pollRunnable: Runnable? = null
@@ -3276,7 +3278,7 @@ class ScreenScanService : Service() {
                         if (cached != null) {
                             showStrategyPanel(cached)
                         }
-                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
+                        seriIoExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
                     }
                 }
                 return START_STICKY
@@ -3292,7 +3294,7 @@ class ScreenScanService : Service() {
                 seriSyncStartedAt = 0L
                 getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit().putString("tableMode", nextMode).apply()
                 updateFloatingCoin(lastCardsCount)
-                triggerExecutor.execute {
+                seriIoExecutor.execute {
                     postIdnSeriMode(nextMode)
                     if (lastSyncedFullCards.size == 13) {
                         pushCardsToIdnSeriRoom(lastSyncedFullCards)
@@ -3315,7 +3317,7 @@ class ScreenScanService : Service() {
                 susunTapDelayMs = prefs.getLong("susunTapDelayMs", 220L).coerceIn(110L, 600L)
                 baseUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: DEFAULT_BASE_URL).trimEnd('/')
                 if (tableMode == "seri") {
-                    triggerExecutor.execute { postIdnSeriMode("seri") }
+                    seriIoExecutor.execute { postIdnSeriMode("seri") }
                 }
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
@@ -3443,7 +3445,7 @@ class ScreenScanService : Service() {
                                         removeStrategyPanelImmediate()
                                     } else {
                                         latestStrategyJson?.let { showStrategyPanel(it) }
-                                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
+                                        seriIoExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
                                     }
                                 } else {
                                     isPausedByUser = false
@@ -3693,7 +3695,7 @@ class ScreenScanService : Service() {
                         setColor(Color.parseColor("#1E293B"))
                     }
                     setOnClickListener {
-                        triggerExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
+                        seriIoExecutor.execute { fetchAndShowStrategy(openPanel = true, userRequestedPanel = true) }
                     }
                 }
                 header.addView(btnRefresh)
@@ -3747,7 +3749,7 @@ class ScreenScanService : Service() {
                         seriSyncStartedAt = 0L
                         getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit().putString("tableMode", next).apply()
                         updateFloatingCoin(lastCardsCount)
-                        triggerExecutor.execute {
+                        seriIoExecutor.execute {
                             postIdnSeriMode(next)
                             if (lastSyncedFullCards.size == 13) {
                                 pushCardsToIdnSeriRoom(lastSyncedFullCards)
@@ -3757,6 +3759,20 @@ class ScreenScanService : Service() {
                     }
                 })
                 container.addView(modeBar)
+                val diagAcc = if (CapsaAutoTapService.isReady()) "ON" else "OFF!"
+                val diagHttp = when {
+                    lastSeriHttpCode in 300..399 -> "HTTP$lastSeriHttpCode"
+                    lastSeriHttpErr.isNotEmpty() -> "ERR"
+                    lastSeriHttpCode in 200..299 -> "OK"
+                    else -> "..."
+                }
+                container.addView(TextView(this).apply {
+                    val base = "Tim: $lastSeriFullCount/3 · Akses: $diagAcc · Strip: $lastStripReadCount/13 · $diagHttp"
+                    text = if (lastAutoSusunStatus.isNotEmpty()) "$base\n$lastAutoSusunStatus" else base
+                    setTextColor(Color.parseColor(if (diagAcc == "OFF!" || diagHttp != "OK") "#FDE68A" else "#94A3B8"))
+                    textSize = 10f
+                    setPadding(dp(4), 0, dp(4), dp(6))
+                })
                 if (tableMode == "seri" && lastSeriResultSummary.isNotEmpty()) {
                     container.addView(TextView(this).apply {
                         text = lastSeriResultSummary
@@ -5203,7 +5219,7 @@ class ScreenScanService : Service() {
                 if (tableMode == "seri" && slot != "induk" && lastSyncedFullCards.size == 13 && myServerCount < 13 && now - lastSeriResyncAt >= 1500L) {
                     lastSeriResyncAt = now
                     val handCopy = lastSyncedFullCards.toList()
-                    triggerExecutor.execute { pushCardsToIdnSeriRoom(handCopy) }
+                    seriIoExecutor.execute { pushCardsToIdnSeriRoom(handCopy) }
                 }
 
                 if (tableMode == "seri" && autoSusunEnabled && !isPausedByUser && slot != "induk" && lastSyncedFullCards.size == 13) {
@@ -5435,6 +5451,7 @@ class ScreenScanService : Service() {
                 rotationLocked = false
                 emptyScanStreak = 0
                 lastCardsCount = 0
+                lastStripReadCount = 0
                 lastSentSignature = ""
                 lastSyncedFullCards = emptyList()
                 lastScannedCardScreenPts = emptyMap()
@@ -5571,40 +5588,57 @@ class ScreenScanService : Service() {
 
                 if (cards.isNotEmpty()) {
                     lastCardsCount = cards.size
+                    lastStripReadCount = cards.size
                     val sig = cards.joinToString(",")
                     val shouldPush = force || manualTap || sig != lastSentSignature || (cards.size >= 13 && lastSyncedFullCards.size < 13)
                     if (shouldPush) {
-                        try {
-                            pushCardsToRoom(cards, keepFull = !manualTap)
+                        if (tableMode == "seri" && cards.size >= 13) {
                             if (scanGen != roundGeneration.get()) return@execute
+                            val handCopy = cards.toList()
                             pendingRetryCards = null
                             lastSentSignature = sig
-                            if (cards.size >= 13) {
-                                roundLocked = true
-                                if (roundFirstSeenAt == 0L) roundFirstSeenAt = System.currentTimeMillis()
-                                lastSyncedFullCards = cards
-                                if (tableMode == "seri") {
-                                    val handCopy = cards.toList()
-                                    triggerExecutor.execute { pushCardsToIdnSeriRoom(handCopy) }
-                                }
-                            } else {
-                                roundLocked = false
-                            }
-                            updateFloatingCoin(cards.size, pendingSync = false)
+                            roundLocked = true
+                            if (roundFirstSeenAt == 0L) roundFirstSeenAt = System.currentTimeMillis()
+                            lastSyncedFullCards = handCopy
+                            seriIoExecutor.execute { pushCardsToIdnSeriRoom(handCopy) }
+                            updateFloatingCoin(handCopy.size, pendingSync = false)
                             mainHandler.post {
                                 val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
-                                val modeTag = if (tableMode == "seri") " · SERI" else ""
-                                updateStatus("Terkirim ${cards.size}/13 ($roomCode · $tag$modeTag): ${cards.joinToString(" ")}")
+                                updateStatus("Kirim Seri ${handCopy.size}/13 ($roomCode · $tag): ${handCopy.joinToString(" ")}")
                             }
-                        } catch (pushErr: Exception) {
-                            if (scanGen == roundGeneration.get()) {
-                                pendingRetryCards = cards
-                                pendingRetryKeepFull = !manualTap
-                                pendingRetryGen = scanGen
-                                lastRetryAt = System.currentTimeMillis()
-                                updateFloatingCoin(cards.size, pendingSync = true)
+                            try {
+                                pushCardsToRoom(handCopy, keepFull = !manualTap)
+                            } catch (_: Exception) {
+                            }
+                        } else {
+                            try {
+                                pushCardsToRoom(cards, keepFull = !manualTap)
+                                if (scanGen != roundGeneration.get()) return@execute
+                                pendingRetryCards = null
+                                lastSentSignature = sig
+                                if (cards.size >= 13) {
+                                    roundLocked = true
+                                    if (roundFirstSeenAt == 0L) roundFirstSeenAt = System.currentTimeMillis()
+                                    lastSyncedFullCards = cards
+                                } else {
+                                    roundLocked = false
+                                }
+                                updateFloatingCoin(cards.size, pendingSync = false)
                                 mainHandler.post {
-                                    updateStatus("Ulang kirim ${cards.size}/13: ${pushErr.message ?: "Koneksi sibuk"}")
+                                    val tag = if (scanEngine == "local") "Lokal · Cepat" else "AI Server"
+                                    val modeTag = if (tableMode == "seri") " · SERI" else ""
+                                    updateStatus("Terkirim ${cards.size}/13 ($roomCode · $tag$modeTag): ${cards.joinToString(" ")}")
+                                }
+                            } catch (pushErr: Exception) {
+                                if (scanGen == roundGeneration.get()) {
+                                    pendingRetryCards = cards
+                                    pendingRetryKeepFull = !manualTap
+                                    pendingRetryGen = scanGen
+                                    lastRetryAt = System.currentTimeMillis()
+                                    updateFloatingCoin(cards.size, pendingSync = true)
+                                    mainHandler.post {
+                                        updateStatus("Ulang kirim ${cards.size}/13: ${pushErr.message ?: "Koneksi sibuk"}")
+                                    }
                                 }
                             }
                         }
@@ -5751,6 +5785,9 @@ class ScreenScanService : Service() {
         seriSyncStartedAt = 0L
         roundFirstSeenAt = 0L
         lastKnownModeSeq = -1
+        lastStripReadCount = 0
+        lastSeriFullCount = 0
+        lastSeriExactZero = false
         pollRunnable?.let { mainHandler.removeCallbacks(it) }
         pollRunnable = null
         mainHandler.post {
@@ -5772,6 +5809,7 @@ class ScreenScanService : Service() {
     override fun onDestroy() {
         cleanup()
         triggerExecutor.shutdownNow()
+        seriIoExecutor.shutdownNow()
         autoSusunExecutor.shutdownNow()
         worker.shutdownNow()
         super.onDestroy()
