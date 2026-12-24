@@ -1332,15 +1332,16 @@ object LocalCardReader {
         return textResult
     }
 
-    // Reads the live IDNPoker landscape countdown stopwatch integer (0..60) at top-right (x=0.772..0.835, y=0.092..0.168)
+    // Reads the live IDNPoker landscape countdown stopwatch integer (0..45) strictly inside the circle (x=0.783..0.823, y=0.100..0.158)
+    // Tight crop excludes the yellow circular border arcs so ML Kit OCR never misreads arcs as extra digits.
     fun readIdnCountdownSeconds(bmp: Bitmap): Int? {
         val w = bmp.width
         val h = bmp.height
         if (w <= h || w < 360 || h < 200) return null
-        val x0 = (w * 0.772f).toInt().coerceIn(0, w - 1)
-        val y0 = (h * 0.092f).toInt().coerceIn(0, h - 1)
-        val cw = (w * 0.063f).toInt().coerceIn(16, w - x0)
-        val ch = (h * 0.076f).toInt().coerceIn(16, h - y0)
+        val x0 = (w * 0.783f).toInt().coerceIn(0, w - 1)
+        val y0 = (h * 0.100f).toInt().coerceIn(0, h - 1)
+        val cw = (w * 0.040f).toInt().coerceIn(16, w - x0)
+        val ch = (h * 0.058f).toInt().coerceIn(16, h - y0)
         return try {
             val crop = Bitmap.createBitmap(bmp, x0, y0, cw, ch)
             val up = Bitmap.createScaledBitmap(crop, cw * 3, ch * 3, true)
@@ -1357,11 +1358,11 @@ object LocalCardReader {
                 val isDigitInk = (r >= 155 && g >= 130 && r - b >= 25) || (r >= 190 && g >= 190 && b >= 180)
                 px[i] = if (isDigitInk) Color.BLACK else Color.WHITE
             }
-            val clean = Bitmap.createBitmap(bw + 24, bh + 24, Bitmap.Config.ARGB_8888)
+            val clean = Bitmap.createBitmap(bw + 32, bh + 32, Bitmap.Config.ARGB_8888)
             val c = android.graphics.Canvas(clean)
             c.drawColor(Color.WHITE)
             val digitBmp = Bitmap.createBitmap(px, bw, bh, Bitmap.Config.ARGB_8888)
-            c.drawBitmap(digitBmp, 12f, 12f, null)
+            c.drawBitmap(digitBmp, 16f, 16f, null)
             digitBmp.recycle()
             up.recycle()
             val res = try {
@@ -1369,9 +1370,11 @@ object LocalCardReader {
             } finally {
                 clean.recycle()
             }
-            val digits = res?.text?.replace(Regex("[^0-9]"), "").orEmpty()
+            val raw = res?.text?.trim().orEmpty()
+            val digits = raw.replace(Regex("[^0-9]"), "")
+            if (digits.length !in 1..2) return null
             val v = digits.toIntOrNull()
-            if (v != null && v in 0..60) v else null
+            if (v != null && v in 0..46) v else null
         } catch (_: Exception) {
             null
         }
@@ -4814,28 +4817,51 @@ class ScreenScanService : Service() {
                 return true
             }
 
-            // MODE SERI: hold GREEN Konfirmasi until IDNPoker stopwatch runs low, staggered P1 -> P2 -> P3!
-            val (targetSecLeft, fallbackElapsedMs) = when (slot.lowercase()) {
-                "p1" -> 7 to 31000L
-                "p2" -> 5 to 34000L
-                else -> 3 to 37000L
+            // MODE SERI: hold GREEN Konfirmasi until IDNPoker 45s stopwatch runs low, staggered P1 -> P2 -> P3!
+            // Uses monotonic countdown validation + minimum elapsed hold floor so OCR glitches can never trigger early Konfirmasi.
+            val targetSecLeft: Int
+            val minHoldElapsedMs: Long
+            val fallbackElapsedMs: Long
+            val maxHoldCapMs: Long
+            when (slot.lowercase()) {
+                "p1" -> {
+                    targetSecLeft = 9
+                    minHoldElapsedMs = 30000L
+                    fallbackElapsedMs = 35000L
+                    maxHoldCapMs = 38000L
+                }
+                "p2" -> {
+                    targetSecLeft = 7
+                    minHoldElapsedMs = 33000L
+                    fallbackElapsedMs = 38000L
+                    maxHoldCapMs = 40000L
+                }
+                else -> {
+                    targetSecLeft = 5
+                    minHoldElapsedMs = 36000L
+                    fallbackElapsedMs = 41000L
+                    maxHoldCapMs = 42000L
+                }
             }
             val startRefMs = if (roundFirstSeenAt > 0L) roundFirstSeenAt else System.currentTimeMillis()
             val holdStartedAt = System.currentTimeMillis()
             var lowSecStreak = 0
             var konfGoneStreak = 0
             var lastSeenKonf = konfReady
+            var lastValidSec: Int? = null
+            var lastValidSecAt = 0L
+            var monotonicSteps = 0
 
             while (roundGeneration.get() == expectedGen && !isPausedByUser && CapsaAutoTapService.isReady()) {
                 val now = System.currentTimeMillis()
                 val elapsedRound = now - startRefMs
                 val elapsedHold = now - holdStartedAt
-                if (elapsedRound >= fallbackElapsedMs || elapsedHold >= 38000L) break
+                if (elapsedRound >= fallbackElapsedMs || elapsedHold >= maxHoldCapMs) break
 
                 val tBmp = acquireFrameOrCached(useCacheIfEmpty = false)
                 if (tBmp != null) {
                     val kNow = findIdnKonfirmasiButtonCenter(tBmp)
-                    val secLeft = try {
+                    val secRaw = try {
                         LocalCardReader.readIdnCountdownSeconds(tBmp)
                     } finally {
                         tBmp.recycle()
@@ -4843,23 +4869,52 @@ class ScreenScanService : Service() {
                     lastSeenKonf = kNow != null
                     if (kNow == null) {
                         konfGoneStreak += 1
-                        if (elapsedHold >= 3000L && konfGoneStreak >= 3) {
+                        if (elapsedHold >= 5000L && konfGoneStreak >= 5) {
                             lastAutoSusunStatus = "Ronde sudah berjalan ($label)"
                             return true
                         }
                     } else {
                         konfGoneStreak = 0
                     }
-                    if (secLeft != null) {
-                        val secTxt = "${secLeft}d"
+
+                    // Validate stopwatch reading monotonically (rejects clipped digits like "35" -> "3" or "5")
+                    var acceptedSec: Int? = null
+                    if (secRaw != null) {
+                        val prevSec = lastValidSec
+                        if (prevSec == null) {
+                            // Only accept an initial low reading (<15) if we have already waited most of the round
+                            if (secRaw >= 15 || elapsedRound >= minHoldElapsedMs) {
+                                acceptedSec = secRaw
+                                lastValidSec = secRaw
+                                lastValidSecAt = now
+                                monotonicSteps = 1
+                            }
+                        } else {
+                            val dtSec = ((now - lastValidSecAt) / 1000L).toInt().coerceAtLeast(0)
+                            val drop = prevSec - secRaw
+                            if (drop in 0..(dtSec + 3)) {
+                                acceptedSec = secRaw
+                                if (drop >= 1) monotonicSteps += 1
+                                lastValidSec = secRaw
+                                lastValidSecAt = now
+                            } else {
+                                // Ignore impossible jump (OCR glitch)
+                                lowSecStreak = 0
+                            }
+                        }
+                    }
+
+                    if (acceptedSec != null) {
+                        val secTxt = "${acceptedSec}d"
                         lastAutoSusunStatus = "Tahan Konfirmasi ($label) · sisa $secTxt (target <= ${targetSecLeft}d)"
                         mainHandler.post {
                             updateStatus("Kartu rapi! Tahan Konfirmasi (${slot.uppercase()}) · sisa $secTxt")
                         }
-                        if (secLeft <= targetSecLeft) {
+                        val allowOcrBreak = elapsedRound >= minHoldElapsedMs || (monotonicSteps >= 4 && acceptedSec <= targetSecLeft)
+                        if (acceptedSec <= targetSecLeft && allowOcrBreak) {
                             lowSecStreak += 1
-                            if (lowSecStreak >= 2 || secLeft <= 2) break
-                        } else {
+                            if (lowSecStreak >= 2) break
+                        } else if (acceptedSec > targetSecLeft) {
                             lowSecStreak = 0
                         }
                     } else {
