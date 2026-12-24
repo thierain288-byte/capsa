@@ -3196,6 +3196,9 @@ class ScreenScanService : Service() {
     private var lastSentSignature = ""
     @Volatile private var roundLocked = false
     @Volatile private var roundFirstSeenAt = 0L
+    @Volatile private var lastRoundFirstSeenHandKey = ""
+    @Volatile private var seriHoldRemainingSec = -1
+    @Volatile private var lastLocalModeChangeAt = 0L
     private val roundGeneration = AtomicInteger(0)
     @Volatile private var lastSyncedFullCards: List<String> = emptyList()
     @Volatile private var lastScannedCardScreenPts: Map<String, Pair<Float, Float>> = emptyMap()
@@ -3289,22 +3292,28 @@ class ScreenScanService : Service() {
             ACTION_TOGGLE_MODE -> {
                 val nextMode = if (tableMode == "seri") "lawan" else "seri"
                 tableMode = nextMode
+                lastLocalModeChangeAt = System.currentTimeMillis()
                 lastArrangedSeriHandKey = ""
                 lastAutoSusunKey = ""
                 seriFailCount = 0
                 lastSeriRetryAt = 0L
                 seriWaitFor3StartedAt = 0L
                 seriSyncStartedAt = 0L
+                seriHoldRemainingSec = -1
+                if (nextMode == "lawan") {
+                    roundFirstSeenAt = 0L
+                    lastRoundFirstSeenHandKey = ""
+                }
                 getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit().putString("tableMode", nextMode).apply()
                 updateFloatingCoin(lastCardsCount)
                 seriIoExecutor.execute {
                     postIdnSeriMode(nextMode)
-                    if (lastSyncedFullCards.size == 13) {
+                    if (nextMode == "seri" && lastSyncedFullCards.size == 13) {
                         pushCardsToIdnSeriRoom(lastSyncedFullCards)
                     }
                 }
                 mainHandler.post {
-                    updateStatus(if (nextMode == "seri") "IDN Mode SERI 0-0-0 AKTIF (sinkron semua HP)" else "IDN Mode LAWAN (Normal)")
+                    updateStatus(if (nextMode == "seri") "IDN Mode SERI AKTIF (sinkron semua HP)" else "Mode SERI DIMATIKAN — semua HP ikut LAWAN!")
                 }
                 return START_STICKY
             }
@@ -3319,9 +3328,8 @@ class ScreenScanService : Service() {
                 autoSusunEnabled = intent.getBooleanExtra(EXTRA_AUTO_SUSUN, prefs.getBoolean("autoSusun", true))
                 susunTapDelayMs = prefs.getLong("susunTapDelayMs", 220L).coerceIn(110L, 600L)
                 baseUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: DEFAULT_BASE_URL).trimEnd('/')
-                if (tableMode == "seri") {
-                    seriIoExecutor.execute { postIdnSeriMode("seri") }
-                }
+                lastLocalModeChangeAt = System.currentTimeMillis()
+                seriIoExecutor.execute { postIdnSeriMode(tableMode) }
 
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val resultData = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
@@ -3492,9 +3500,14 @@ class ScreenScanService : Service() {
                     bg.setStroke(dp(2), Color.parseColor("#CBD5E1"))
                 }
                 arranging -> {
-                    coin.text = "${slot.uppercase()}\n${if (tableMode == "seri") "SERI.." else "TAP.."}"
-                    bg.setColor(Color.parseColor("#7C3AED"))
-                    bg.setStroke(dp(2), Color.parseColor("#DDD6FE"))
+                    val holdSec = seriHoldRemainingSec
+                    coin.text = when {
+                        tableMode == "seri" && holdSec >= 0 -> "${slot.uppercase()}\nT ${holdSec}d"
+                        tableMode == "seri" -> "${slot.uppercase()}\nSERI.."
+                        else -> "${slot.uppercase()}\nTAP.."
+                    }
+                    bg.setColor(Color.parseColor(if (tableMode == "seri" && holdSec >= 0) "#4F46E5" else "#7C3AED"))
+                    bg.setStroke(dp(2), Color.parseColor(if (holdSec in 0..9) "#FDE047" else "#DDD6FE"))
                 }
                 tableMode == "seri" -> {
                     val line2 = when {
@@ -3730,33 +3743,46 @@ class ScreenScanService : Service() {
                     setPadding(0, 0, 0, dp(6))
                 }
                 modeBar.addView(TextView(this).apply {
-                    text = if (tableMode == "seri") "MODE: SERI 0-0-0 (Auto Konfirmasi)" else "MODE: LAWAN (Manual Konfirmasi)"
+                    text = if (tableMode == "seri") "MATIKAN SERI → SEMUA LAWAN" else "AKTIFKAN SERI → SEMUA 0-0-0"
                     setTextColor(Color.WHITE)
                     textSize = 11f
                     setTypeface(null, Typeface.BOLD)
                     gravity = Gravity.CENTER
-                    setPadding(dp(8), dp(6), dp(8), dp(6))
+                    setPadding(dp(8), dp(7), dp(8), dp(7))
                     background = GradientDrawable().apply {
                         cornerRadius = dp(7).toFloat()
-                        setColor(Color.parseColor(if (tableMode == "seri") "#6D28D9" else "#0284C7"))
+                        setColor(Color.parseColor(if (tableMode == "seri") "#DC2626" else "#6D28D9"))
                     }
                     layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
                     setOnClickListener {
                         val next = if (tableMode == "seri") "lawan" else "seri"
                         tableMode = next
+                        lastLocalModeChangeAt = System.currentTimeMillis()
                         lastArrangedSeriHandKey = ""
                         lastAutoSusunKey = ""
                         seriFailCount = 0
                         lastSeriRetryAt = 0L
                         seriWaitFor3StartedAt = 0L
                         seriSyncStartedAt = 0L
+                        seriHoldRemainingSec = -1
+                        if (next == "lawan") {
+                            roundFirstSeenAt = 0L
+                            lastRoundFirstSeenHandKey = ""
+                        }
                         getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit().putString("tableMode", next).apply()
                         updateFloatingCoin(lastCardsCount)
                         seriIoExecutor.execute {
                             postIdnSeriMode(next)
-                            if (lastSyncedFullCards.size == 13) {
+                            if (next == "seri" && lastSyncedFullCards.size == 13) {
                                 pushCardsToIdnSeriRoom(lastSyncedFullCards)
                             }
+                        }
+                        mainHandler.post {
+                            Toast.makeText(
+                                this@ScreenScanService,
+                                if (next == "lawan") "Mode SERI DIMATIKAN — semua HP ikut LAWAN!" else "Mode SERI AKTIF — semua HP ikut 0-0-0!",
+                                Toast.LENGTH_SHORT
+                            ).show()
                         }
                         showStrategyPanel(data)
                     }
@@ -3770,7 +3796,7 @@ class ScreenScanService : Service() {
                     else -> "..."
                 }
                 container.addView(TextView(this).apply {
-                    val base = "Tim: $lastSeriFullCount/3 · Akses: $diagAcc · Strip: $lastStripReadCount/13 · $diagHttp"
+                    val base = "Tim: $lastSeriFullCount/3 · Akses: $diagAcc · Strip: $lastStripReadCount/13 · $diagHttp · V3.9.2"
                     text = if (lastAutoSusunStatus.isNotEmpty()) "$base\n$lastAutoSusunStatus" else base
                     setTextColor(Color.parseColor(if (diagAcc == "OFF!" || diagHttp != "OK") "#FDE68A" else "#94A3B8"))
                     textSize = 10f
@@ -4367,7 +4393,7 @@ class ScreenScanService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Capsa V3.9 · $slot ($roomCode) · ${tableMode.uppercase()}")
+            .setContentTitle("Capsa V3.9.2 · $slot ($roomCode) · ${tableMode.uppercase()}")
             .setContentText(text)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_rotate, if (tableMode == "seri") "Ke LAWAN" else "Ke SERI", toggleModeIntent)
@@ -4843,8 +4869,10 @@ class ScreenScanService : Service() {
                     maxHoldCapMs = 42000L
                 }
             }
-            val startRefMs = if (roundFirstSeenAt > 0L) roundFirstSeenAt else System.currentTimeMillis()
-            val holdStartedAt = System.currentTimeMillis()
+            // Clamp roundFirstSeenAt so a stale timestamp from the previous round can NEVER trigger an instant Konfirmasi tap!
+            val nowStart = System.currentTimeMillis()
+            val startRefMs = if (roundFirstSeenAt in (nowStart - 20000L)..nowStart) roundFirstSeenAt else nowStart
+            val holdStartedAt = nowStart
             var lowSecStreak = 0
             var konfGoneStreak = 0
             var lastSeenKonf = konfReady
@@ -4852,7 +4880,11 @@ class ScreenScanService : Service() {
             var lastValidSecAt = 0L
             var monotonicSteps = 0
 
-            while (roundGeneration.get() == expectedGen && !isPausedByUser && CapsaAutoTapService.isReady()) {
+            val initEstLeft = ((fallbackElapsedMs - (nowStart - startRefMs)) / 1000L).toInt().coerceAtLeast(1)
+            seriHoldRemainingSec = initEstLeft
+            updateFloatingCoin(lastCardsCount)
+
+            while (roundGeneration.get() == expectedGen && !isPausedByUser && tableMode == "seri" && CapsaAutoTapService.isReady()) {
                 val now = System.currentTimeMillis()
                 val elapsedRound = now - startRefMs
                 val elapsedHold = now - holdStartedAt
@@ -4882,7 +4914,6 @@ class ScreenScanService : Service() {
                     if (secRaw != null) {
                         val prevSec = lastValidSec
                         if (prevSec == null) {
-                            // Only accept an initial low reading (<15) if we have already waited most of the round
                             if (secRaw >= 15 || elapsedRound >= minHoldElapsedMs) {
                                 acceptedSec = secRaw
                                 lastValidSec = secRaw
@@ -4898,15 +4929,16 @@ class ScreenScanService : Service() {
                                 lastValidSec = secRaw
                                 lastValidSecAt = now
                             } else {
-                                // Ignore impossible jump (OCR glitch)
                                 lowSecStreak = 0
                             }
                         }
                     }
 
                     if (acceptedSec != null) {
+                        seriHoldRemainingSec = acceptedSec
                         val secTxt = "${acceptedSec}d"
                         lastAutoSusunStatus = "Tahan Konfirmasi ($label) · sisa $secTxt (target <= ${targetSecLeft}d)"
+                        updateFloatingCoin(lastCardsCount)
                         mainHandler.post {
                             updateStatus("Kartu rapi! Tahan Konfirmasi (${slot.uppercase()}) · sisa $secTxt")
                         }
@@ -4918,13 +4950,28 @@ class ScreenScanService : Service() {
                             lowSecStreak = 0
                         }
                     } else {
-                        val estLeft = ((fallbackElapsedMs - elapsedRound) / 1000L).coerceAtLeast(0L)
+                        val estLeft = ((fallbackElapsedMs - elapsedRound) / 1000L).toInt().coerceAtLeast(0)
+                        seriHoldRemainingSec = estLeft
                         lastAutoSusunStatus = "Tahan Konfirmasi ($label) · jeda ${estLeft}d"
+                        updateFloatingCoin(lastCardsCount)
                     }
+                } else {
+                    val estLeft = ((fallbackElapsedMs - elapsedRound) / 1000L).toInt().coerceAtLeast(0)
+                    seriHoldRemainingSec = estLeft
+                    updateFloatingCoin(lastCardsCount)
                 }
                 Thread.sleep(650L)
             }
 
+            seriHoldRemainingSec = -1
+            if (tableMode != "seri") {
+                lastAutoSusunStatus = "Mode SERI dimatikan — Konfirmasi dibatalkan (manual)"
+                mainHandler.post {
+                    updateStatus(lastAutoSusunStatus)
+                    Toast.makeText(this, "SERI OFF — tekan Konfirmasi manual!", Toast.LENGTH_SHORT).show()
+                }
+                return true
+            }
             if (roundGeneration.get() != expectedGen || isPausedByUser || !CapsaAutoTapService.isReady()) return true
 
             val chkBmp = acquireFrameOrCached(useCacheIfEmpty = false)
@@ -4955,6 +5002,7 @@ class ScreenScanService : Service() {
             lastAutoSusunStatus = "Gagal Auto-Susun: ${e.message ?: "Error"}"
             return false
         } finally {
+            seriHoldRemainingSec = -1
             isAutoArranging.set(false)
             updateFloatingCoin(lastCardsCount)
         }
@@ -5065,6 +5113,9 @@ class ScreenScanService : Service() {
                             lastScannedCardScreenPts = emptyMap()
                             roundGeneration.incrementAndGet()
                             roundLocked = false
+                            roundFirstSeenAt = 0L
+                            lastRoundFirstSeenHandKey = ""
+                            seriHoldRemainingSec = -1
                             rotationLocked = false
                             emptyScanStreak = 0
                             noCardsStreak = 0
@@ -5162,11 +5213,18 @@ class ScreenScanService : Service() {
             }
             OutputStreamWriter(conn.outputStream).use { it.write(body.toString()) }
             val code = conn.responseCode
-            try { (if (code in 200..299) conn.inputStream else conn.errorStream)?.use { it.readBytes() } } catch (_: Exception) {}
+            val respTxt = try {
+                (if (code in 200..299) conn.inputStream else conn.errorStream)?.bufferedReader()?.use { it.readText() }.orEmpty()
+            } catch (_: Exception) { "" }
             conn.disconnect()
             if (code in 200..299) {
                 lastSeriHttpCode = code
                 lastSeriHttpErr = ""
+                try {
+                    val obj = JSONObject(respTxt)
+                    val seq = obj.optInt("modeSeq", -1)
+                    if (seq >= 0) lastKnownModeSeq = seq
+                } catch (_: Exception) {}
             } else {
                 reportIdnSeriHttpIssue(code, "mode:set ditolak")
             }
@@ -5228,28 +5286,45 @@ class ScreenScanService : Service() {
                 latestSeriJson = obj
                 val serverMode = obj.optString("mode", "lawan")
                 val modeSeq = obj.optInt("modeSeq", 0)
+                val nowMode = System.currentTimeMillis()
+                val inLocalGrace = nowMode - lastLocalModeChangeAt < 2500L
+                fun applyRemoteMode(nextM: String) {
+                    if (nextM == tableMode) return
+                    tableMode = nextM
+                    lastArrangedSeriHandKey = ""
+                    lastAutoSusunKey = ""
+                    seriFailCount = 0
+                    seriWaitFor3StartedAt = 0L
+                    seriSyncStartedAt = 0L
+                    seriHoldRemainingSec = -1
+                    if (nextM == "lawan") {
+                        roundFirstSeenAt = 0L
+                        lastRoundFirstSeenHandKey = ""
+                    }
+                    getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit().putString("tableMode", nextM).apply()
+                    updateFloatingCoin(lastCardsCount)
+                    mainHandler.post {
+                        val msg = if (nextM == "lawan") {
+                            "Mode SERI DIMATIKAN oleh HP lain → semua ikut LAWAN"
+                        } else {
+                            "Mode SERI DIAKTIFKAN oleh HP lain → semua ikut 0-0-0"
+                        }
+                        updateStatus(msg)
+                        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                    }
+                }
                 if (lastKnownModeSeq == -1) {
                     lastKnownModeSeq = modeSeq
-                    if (modeSeq > 0 && serverMode != tableMode) {
-                        tableMode = serverMode
-                        lastArrangedSeriHandKey = ""
-                        getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit().putString("tableMode", serverMode).apply()
+                    if (!inLocalGrace && modeSeq > 0 && serverMode != tableMode) {
+                        applyRemoteMode(serverMode)
                     }
                 } else if (modeSeq != lastKnownModeSeq) {
                     lastKnownModeSeq = modeSeq
-                    if (serverMode != tableMode) {
-                        tableMode = serverMode
-                        lastArrangedSeriHandKey = ""
-                        lastAutoSusunKey = ""
-                        seriFailCount = 0
-                        seriWaitFor3StartedAt = 0L
-                        getSharedPreferences("capsa_prefs", MODE_PRIVATE).edit().putString("tableMode", serverMode).apply()
-                        updateFloatingCoin(lastCardsCount)
+                    if (!inLocalGrace && serverMode != tableMode) {
+                        applyRemoteMode(serverMode)
                     }
-                } else if (modeSeq > 0 && serverMode != tableMode) {
-                    tableMode = serverMode
-                    lastArrangedSeriHandKey = ""
-                    updateFloatingCoin(lastCardsCount)
+                } else if (!inLocalGrace && modeSeq > 0 && serverMode != tableMode) {
+                    applyRemoteMode(serverMode)
                 }
 
                 val resObj = obj.optJSONObject("result")
@@ -5503,6 +5578,8 @@ class ScreenScanService : Service() {
                 roundGeneration.incrementAndGet()
                 roundLocked = false
                 roundFirstSeenAt = 0L
+                lastRoundFirstSeenHandKey = ""
+                seriHoldRemainingSec = -1
                 rotationLocked = false
                 emptyScanStreak = 0
                 lastCardsCount = 0
@@ -5653,7 +5730,11 @@ class ScreenScanService : Service() {
                             pendingRetryCards = null
                             lastSentSignature = sig
                             roundLocked = true
-                            if (roundFirstSeenAt == 0L) roundFirstSeenAt = System.currentTimeMillis()
+                            val handKey = handCopy.sorted().joinToString(",")
+                            if (handKey != lastRoundFirstSeenHandKey || roundFirstSeenAt == 0L) {
+                                lastRoundFirstSeenHandKey = handKey
+                                roundFirstSeenAt = System.currentTimeMillis()
+                            }
                             lastSyncedFullCards = handCopy
                             seriIoExecutor.execute { pushCardsToIdnSeriRoom(handCopy) }
                             updateFloatingCoin(handCopy.size, pendingSync = false)
@@ -5673,7 +5754,11 @@ class ScreenScanService : Service() {
                                 lastSentSignature = sig
                                 if (cards.size >= 13) {
                                     roundLocked = true
-                                    if (roundFirstSeenAt == 0L) roundFirstSeenAt = System.currentTimeMillis()
+                                    val handKey = cards.sorted().joinToString(",")
+                                    if (handKey != lastRoundFirstSeenHandKey || roundFirstSeenAt == 0L) {
+                                        lastRoundFirstSeenHandKey = handKey
+                                        roundFirstSeenAt = System.currentTimeMillis()
+                                    }
                                     lastSyncedFullCards = cards
                                 } else {
                                     roundLocked = false
@@ -5839,6 +5924,9 @@ class ScreenScanService : Service() {
         seriWaitFor3StartedAt = 0L
         seriSyncStartedAt = 0L
         roundFirstSeenAt = 0L
+        lastRoundFirstSeenHandKey = ""
+        seriHoldRemainingSec = -1
+        lastLocalModeChangeAt = 0L
         lastKnownModeSeq = -1
         lastStripReadCount = 0
         lastSeriFullCount = 0
