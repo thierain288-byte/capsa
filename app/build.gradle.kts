@@ -11,8 +11,8 @@ android {
         applicationId = "com.capsa.autoreader"
         minSdk = 26
         targetSdk = 34
-        versionCode = 22
-        versionName = "3.9"
+        versionCode = 27
+        versionName = "3.14"
     }
 
     buildTypes {
