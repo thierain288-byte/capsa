@@ -199,7 +199,7 @@ class MainActivity : AppCompatActivity() {
             val trigLabel = if (triggerMode == "display") "Tekan DISPLAY Induk" else "Otomatis"
             val modeLabel = if (tableMode == "seri") "ANTI-BUST" else "LAWAN"
             val autoLabel = if (autoSusun && CapsaAutoTapService.isReady()) "Auto-Susun ON" else "Panel Saja"
-            tvStatus.text = "Aktif v3.17 ($slot · $room · $modeLabel · $engineLabel · $trigLabel · $autoLabel). Buka IDNPoker!"
+            tvStatus.text = "Aktif v3.18 ($slot · $room · $modeLabel · $engineLabel · $trigLabel · $autoLabel). Buka IDNPoker!"
         } else {
             Toast.makeText(this, "Izin tangkap layar dibatalkan", Toast.LENGTH_SHORT).show()
         }
@@ -3751,21 +3751,7 @@ class ScreenScanService : Service() {
             }
             if (lastCoinArranging != arranging) {
                 lastCoinArranging = arranging
-                coin.alpha = if (arranging) 0.45f else 1f
-                val lp = floatingCoinParams
-                val wm = windowManager
-                if (lp != null && wm != null) {
-                    val baseFlags = lp.flags and WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE.inv()
-                    lp.flags = if (arranging) {
-                        baseFlags or WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE
-                    } else {
-                        baseFlags
-                    }
-                    try {
-                        wm.updateViewLayout(coin, lp)
-                    } catch (_: Exception) {
-                    }
-                }
+                coin.alpha = if (arranging) 0.55f else 1f
             }
         }
         if (Looper.myLooper() == Looper.getMainLooper()) {
@@ -3998,7 +3984,7 @@ class ScreenScanService : Service() {
                     else -> "..."
                 }
                 container.addView(TextView(this).apply {
-                    val base = "Tim: $lastSeriFullCount/3 · Akses: $diagAcc · Strip: $lastStripReadCount/13 · $diagHttp · v3.17"
+                    val base = "Tim: $lastSeriFullCount/3 · Akses: $diagAcc · Strip: $lastStripReadCount/13 · $diagHttp · v3.18"
                     text = if (lastAutoSusunStatus.isNotEmpty()) "$base\n$lastAutoSusunStatus" else base
                     setTextColor(Color.parseColor(if (diagAcc == "OFF!" || diagHttp != "OK") "#FDE68A" else "#94A3B8"))
                     textSize = 10f
@@ -4512,6 +4498,7 @@ class ScreenScanService : Service() {
                 } else ""
 
                 val canAutoRun = has13Plan &&
+                    tableMode != "seri" &&
                     autoSusunEnabled &&
                     CapsaAutoTapService.isReady() &&
                     !isPausedByUser &&
@@ -4596,7 +4583,7 @@ class ScreenScanService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Capsa v3.17 · $slot ($roomCode) · ${if (tableMode == "seri") "ANTI-BUST" else "LAWAN"}")
+            .setContentTitle("Capsa v3.18 · $slot ($roomCode) · ${if (tableMode == "seri") "ANTI-BUST" else "LAWAN"}")
             .setContentText(text)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_rotate, if (tableMode == "seri") "Ke LAWAN" else "Ke ANTI-BUST", toggleModeIntent)
@@ -4767,7 +4754,7 @@ class ScreenScanService : Service() {
         val w = bmp.width
         val h = bmp.height
         if (w <= h || w < 360 || h < 200) return false
-        val x0 = (w * 0.345f).toInt().coerceIn(0, w - 1)
+        val x0 = (w * 0.255f).toInt().coerceIn(0, w - 1)
         val x1 = (w * 0.415f).toInt().coerceIn(x0, w - 1)
         val y0 = (h * 0.52f).toInt().coerceIn(0, h - 1)
         val y1 = (h * 0.70f).toInt().coerceIn(y0, h - 1)
@@ -4783,7 +4770,7 @@ class ScreenScanService : Service() {
             }
             y += 2
         }
-        return tot > 0 && (wc.toFloat() / tot.toFloat()) >= 0.20f
+        return tot > 0 && (wc.toFloat() / tot.toFloat()) >= 0.12f
     }
 
     private fun cardWhiteFracNear(bmp: Bitmap, bmpX: Float, bmpY: Float): Float {
@@ -4963,7 +4950,10 @@ class ScreenScanService : Service() {
                     if (lastAutoSusunStatus.isEmpty() || lastAutoSusunStatus.startsWith("Dilewati:")) {
                         lastAutoSusunStatus = "Sudah disusun / menunggu ronde baru"
                     }
-                    return false
+                    if (sawArrangeModal) {
+                        lastAutoSusunDone = true
+                    }
+                    return sawArrangeModal || lastAutoSusunDone
                 }
                 lastAutoSusunStatus = if (manualTrigger) {
                     "Pastikan 13 kartu masih di strip bawah (tekan Reset di meja dulu)"
@@ -4986,11 +4976,13 @@ class ScreenScanService : Service() {
             }
             val tapOrder = bottom + middle + top
             val resolvedPts = ArrayList<Pair<Float, Float>>(13)
+            val resolvedByCode = LinkedHashMap<String, Pair<Float, Float>>(13)
             val missingCodes = ArrayList<String>()
             for (code in tapOrder) {
                 val pt = liveScreenPts[code] ?: cachedPts[code]
                 if (pt != null) {
                     resolvedPts.add(pt)
+                    resolvedByCode[code] = pt
                 } else {
                     missingCodes.add(code)
                 }
@@ -5013,16 +5005,42 @@ class ScreenScanService : Service() {
 
             val isLandscape = realDisplayW > realDisplayH
             val tapDurMs = if (isLandscape) 125L else 95L
-            val delayMs = susunTapDelayMs.coerceIn(if (isLandscape) 235L else 110L, 600L)
-            val firstBmpPt = liveBmpPts[tapOrder[0]]
+            val delayMs = susunTapDelayMs.coerceIn(if (isLandscape) 245L else 110L, 600L)
             val label = if (isSeriPlan) "ANTI-BUST" else "LAWAN"
 
-            for (idx in resolvedPts.indices) {
+            // IDNPoker Landscape re-centers remaining cards inward after every single tap (13 -> 12 -> ... -> 1).
+            // Track remaining strip order dynamically so every tap hits the exact centered card position!
+            val sortedStripByX = resolvedByCode.entries.sortedBy { it.value.first }
+            val remainingStrip = sortedStripByX.map { it.key }.toMutableList()
+            val minStripX = sortedStripByX.first().value.first
+            val maxStripX = sortedStripByX.last().value.first
+            val stripSpanX = maxStripX - minStripX
+            val canUseDynamicCenterStrip = isLandscape &&
+                remainingStrip.size == 13 &&
+                stripSpanX >= realDisplayW * 0.48f
+            val stripMidX = (minStripX + maxStripX) * 0.5f
+            val stripStepX = stripSpanX / 12f
+            val stripMedianY = sortedStripByX.map { it.value.second }.sorted()[sortedStripByX.size / 2]
+
+            for (idx in tapOrder.indices) {
                 if (roundGeneration.get() != expectedGen || isPausedByUser || !CapsaAutoTapService.isReady()) {
                     lastAutoSusunStatus = "Auto-Susun dihentikan di kartu #${idx + 1}"
                     return false
                 }
-                val (tx, ty) = resolvedPts[idx]
+                val code = tapOrder[idx]
+                val (tx, ty) = if (canUseDynamicCenterStrip) {
+                    val pos = remainingStrip.indexOf(code)
+                    val remCount = remainingStrip.size
+                    if (pos >= 0 && remCount > 0) {
+                        val dynX = (stripMidX + (pos - (remCount - 1) * 0.5f) * stripStepX)
+                            .coerceIn(6f, (realDisplayW - 6).toFloat())
+                        dynX to stripMedianY
+                    } else {
+                        resolvedPts[idx]
+                    }
+                } else {
+                    resolvedPts[idx]
+                }
                 val dotColor = when {
                     idx < 5 -> "#FACC15"
                     idx < 10 -> "#38BDF8"
@@ -5031,29 +5049,23 @@ class ScreenScanService : Service() {
                 showTapDot(tx, ty, dotColor)
                 CapsaAutoTapService.tap(tx, ty, durationMs = tapDurMs)
 
-                // First-tap verification gate in IDNPoker Landscape (prevents swallowed 1st tap shifting all 12 cards!)
+                // First-tap verification gate in IDNPoker Landscape (uses bottom[0] slot check, never shifted neighbor white!)
                 if (idx == 0 && isLandscape) {
                     for (verifyTry in 0..2) {
                         Thread.sleep(320L)
                         val vBmp = acquireFrameOrCached(useCacheIfEmpty = false) ?: break
                         val slotFilled = isIdnFirstSlotFilled(vBmp)
                         val konfVisible = findIdnKonfirmasiButtonCenter(vBmp) != null
-                        val stillWhite = if (firstBmpPt != null) {
-                            cardWhiteFracNear(
-                                vBmp,
-                                firstBmpPt.first * (vBmp.width.toFloat() / liveBmpW.toFloat()),
-                                firstBmpPt.second * (vBmp.height.toFloat() / liveBmpH.toFloat())
-                            )
-                        } else 0f
                         vBmp.recycle()
-                        if (slotFilled || konfVisible || stillWhite < 0.35f) break
+                        if (slotFilled || konfVisible) break
                         if (verifyTry < 2 && roundGeneration.get() == expectedGen && !isPausedByUser && CapsaAutoTapService.isReady()) {
                             CapsaAutoTapService.tap(tx, ty, durationMs = tapDurMs)
                         }
                     }
-                } else if (idx < resolvedPts.size - 1) {
+                } else if (idx < tapOrder.size - 1) {
                     Thread.sleep(delayMs)
                 }
+                remainingStrip.remove(code)
             }
 
             // Landscape leftover-card recovery (up to 6 passes): catches stuck cards until Konfirmasi lights up GREEN!
@@ -5625,8 +5637,12 @@ class ScreenScanService : Service() {
                 fun applyRemoteMode(nextM: String) {
                     if (nextM == tableMode) return
                     tableMode = nextM
-                    lastArrangedSeriHandKey = ""
-                    lastAutoSusunKey = ""
+                    if (!lastAutoSusunDone) {
+                        lastArrangedSeriHandKey = ""
+                        lastAutoSusunKey = ""
+                    } else if (lastSyncedFullCards.size == 13) {
+                        lastArrangedSeriHandKey = lastSyncedFullCards.sorted().joinToString(",")
+                    }
                     seriFailCount = 0
                     seriWaitFor3StartedAt = 0L
                     seriSyncStartedAt = 0L
@@ -5692,7 +5708,7 @@ class ScreenScanService : Service() {
                     seriIoExecutor.execute { pushCardsToIdnSeriRoom(handCopy) }
                 }
 
-                if (tableMode == "seri" && autoSusunEnabled && !isPausedByUser && slot != "induk" && lastSyncedFullCards.size == 13) {
+                if (tableMode == "seri" && autoSusunEnabled && !isPausedByUser && !lastAutoSusunDone && slot != "induk" && lastSyncedFullCards.size == 13) {
                     if (!CapsaAutoTapService.isReady()) {
                         lastAutoSusunStatus = "Izin Aksesibilitas belum aktif!"
                         if (now - lastNoAccToastAt >= 6000L) {
@@ -5701,7 +5717,7 @@ class ScreenScanService : Service() {
                         }
                     } else {
                         val myHandKey = lastSyncedFullCards.sorted().joinToString(",")
-                        if (lastArrangedSeriHandKey != myHandKey && seriFailCount < 20 && now - lastSeriRetryAt >= 650L && !isAutoArranging.get()) {
+                        if (lastArrangedSeriHandKey != myHandKey && seriFailCount < 4 && now - lastSeriRetryAt >= 900L && !isAutoArranging.get()) {
                             var planToRun: JSONObject? = null
                             var planTag = ""
                             if (fullCount >= 3) {
