@@ -199,7 +199,7 @@ class MainActivity : AppCompatActivity() {
             val trigLabel = if (triggerMode == "display") "Tekan DISPLAY Induk" else "Otomatis"
             val modeLabel = if (tableMode == "seri") "ANTI-BUST" else "LAWAN"
             val autoLabel = if (autoSusun && CapsaAutoTapService.isReady()) "Auto-Susun ON" else "Panel Saja"
-            tvStatus.text = "Aktif v3.16 ($slot · $room · $modeLabel · $engineLabel · $trigLabel · $autoLabel). Buka IDNPoker!"
+            tvStatus.text = "Aktif v3.17 ($slot · $room · $modeLabel · $engineLabel · $trigLabel · $autoLabel). Buka IDNPoker!"
         } else {
             Toast.makeText(this, "Izin tangkap layar dibatalkan", Toast.LENGTH_SHORT).show()
         }
@@ -3306,9 +3306,7 @@ class ScreenScanService : Service() {
     @Volatile private var triggerMode = "display"
     @Volatile private var tableMode = "lawan"
     @Volatile private var autoSusunEnabled = true
-    @Volatile private var lastNaturalCheckAt = 0L
-    @Volatile private var lastNaturalTapAt = 0L
-    @Volatile private var naturalSeenStreak = 0
+    @Volatile private var lastCacheCopyAt = 0L
     @Volatile private var susunTapDelayMs = 220L
 
     private var capWidth = 720
@@ -3373,6 +3371,7 @@ class ScreenScanService : Service() {
     @Volatile private var lastSeriRetryAt = 0L
     @Volatile private var latestSeriJson: JSONObject? = null
     private val isScanning = AtomicBoolean(false)
+    private val isPollingFrame = AtomicBoolean(false)
     private val isAutoArranging = AtomicBoolean(false)
     @Volatile private var isPausedByUser = false
 
@@ -3388,6 +3387,7 @@ class ScreenScanService : Service() {
     private var strategyPanelParams: WindowManager.LayoutParams? = null
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val captureExecutor = Executors.newSingleThreadExecutor()
     private val worker = Executors.newSingleThreadExecutor()
     private val triggerExecutor = Executors.newSingleThreadExecutor()
     private val seriIoExecutor = Executors.newFixedThreadPool(2)
@@ -3412,7 +3412,7 @@ class ScreenScanService : Service() {
                 pendingRetryCards = null
                 updateFloatingCoin(lastCardsCount)
                 if (!isScanning.get()) {
-                    captureAndSendFrame(force = true, manualTap = true)
+                    captureExecutor.execute { captureAndSendFrame(force = true, manualTap = true) }
                 }
                 return START_STICKY
             }
@@ -3467,7 +3467,7 @@ class ScreenScanService : Service() {
                 triggerMode = intent.getStringExtra(EXTRA_TRIGGER_MODE) ?: "display"
                 tableMode = intent.getStringExtra(EXTRA_TABLE_MODE) ?: prefs.getString("tableMode", "lawan") ?: "lawan"
                 autoSusunEnabled = intent.getBooleanExtra(EXTRA_AUTO_SUSUN, prefs.getBoolean("autoSusun", true))
-                lastNaturalCheckAt = 0L
+                lastCacheCopyAt = 0L
                 susunTapDelayMs = prefs.getLong("susunTapDelayMs", 220L).coerceIn(110L, 600L)
                 val incomingUrl = (intent.getStringExtra(EXTRA_SERVER_URL) ?: "").trim().trimEnd('/')
                 baseUrl = if (incomingUrl.isEmpty() || incomingUrl.contains("ais-dev-") || incomingUrl.contains("ais-pre-")) {
@@ -3998,7 +3998,7 @@ class ScreenScanService : Service() {
                     else -> "..."
                 }
                 container.addView(TextView(this).apply {
-                    val base = "Tim: $lastSeriFullCount/3 · Akses: $diagAcc · Strip: $lastStripReadCount/13 · $diagHttp · v3.16"
+                    val base = "Tim: $lastSeriFullCount/3 · Akses: $diagAcc · Strip: $lastStripReadCount/13 · $diagHttp · v3.17"
                     text = if (lastAutoSusunStatus.isNotEmpty()) "$base\n$lastAutoSusunStatus" else base
                     setTextColor(Color.parseColor(if (diagAcc == "OFF!" || diagHttp != "OK") "#FDE68A" else "#94A3B8"))
                     textSize = 10f
@@ -4596,7 +4596,7 @@ class ScreenScanService : Service() {
 
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("Capsa v3.16 · $slot ($roomCode) · ${if (tableMode == "seri") "ANTI-BUST" else "LAWAN"}")
+            .setContentTitle("Capsa v3.17 · $slot ($roomCode) · ${if (tableMode == "seri") "ANTI-BUST" else "LAWAN"}")
             .setContentText(text)
             .setOngoing(true)
             .addAction(android.R.drawable.ic_menu_rotate, if (tableMode == "seri") "Ke LAWAN" else "Ke ANTI-BUST", toggleModeIntent)
@@ -4763,189 +4763,6 @@ class ScreenScanService : Service() {
         return rt > 0 && (rg.toFloat() / rt.toFloat()) >= 0.35f
     }
 
-    // Detects the bright gold/amber NATURAL special-hand button in IDNPoker Landscape
-    // Calibrated on real 1280x576 No Broadway screenshot:
-    // resetFrac=0.728, feltFrac=0.000, goldHits=490, amberHits=558, darkAbove=1.000, center=(0.743, 0.594)
-    private fun findIdnNaturalButtonCenter(bmp: Bitmap): Pair<Float, Float>? {
-        val w = bmp.width
-        val h = bmp.height
-        if (w <= h || w < 360 || h < 200) return null
-
-        // 1. Verify arranging modal is open (grey Reset button visible)
-        if (!isIdnLandscapeArrangeOpen(bmp)) return null
-
-        // 2. Ensure NOT on bright live showdown table felt
-        var ft = 0
-        var fn = 0
-        val fBoxes = arrayOf(
-            floatArrayOf(0.34f, 0.25f, 0.43f, 0.42f),
-            floatArrayOf(0.57f, 0.25f, 0.66f, 0.42f)
-        )
-        for (fb in fBoxes) {
-            val fx0 = (w * fb[0]).toInt().coerceIn(0, w - 1)
-            val fx1 = (w * fb[2]).toInt().coerceIn(fx0, w - 1)
-            val fy0 = (h * fb[1]).toInt().coerceIn(0, h - 1)
-            val fy1 = (h * fb[3]).toInt().coerceIn(fy0, h - 1)
-            var fy = fy0
-            while (fy <= fy1) {
-                var fx = fx0
-                while (fx <= fx1) {
-                    val p = bmp.getPixel(fx, fy)
-                    val r = (p shr 16) and 0xFF
-                    val g = (p shr 8) and 0xFF
-                    val b = p and 0xFF
-                    fn += 1
-                    if (g >= 95 && b >= 75 && g > r + 25 && b > r + 15) ft += 1
-                    fx += 6
-                }
-                fy += 6
-            }
-        }
-        if (fn > 0 && (ft.toFloat() / fn.toFloat()) > 0.15f) return null
-
-        // 3. Locate upper bright gold bar of the NATURAL button
-        val gx0 = (w * 0.66f).toInt().coerceIn(0, w - 1)
-        val gx1 = (w * 0.85f).toInt().coerceIn(gx0, w - 1)
-        val gy0 = (h * 0.50f).toInt().coerceIn(0, h - 1)
-        val gy1 = (h * 0.66f).toInt().coerceIn(gy0, h - 1)
-        var gHits = 0
-        var gMinX = w
-        var gMaxX = 0
-        var gMinY = h
-        var gMaxY = 0
-        var gy = gy0
-        while (gy <= gy1) {
-            var gx = gx0
-            while (gx <= gx1) {
-                val p = bmp.getPixel(gx, gy)
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                if (r >= 185 && g >= 150 && b <= 110 && (r - b) >= 80 && (g - b) >= 55) {
-                    gHits += 1
-                    if (gx < gMinX) gMinX = gx
-                    if (gx > gMaxX) gMaxX = gx
-                    if (gy < gMinY) gMinY = gy
-                    if (gy > gMaxY) gMaxY = gy
-                }
-                gx += 2
-            }
-            gy += 2
-        }
-        val scale = (w.toFloat() / 1280f) * (h.toFloat() / 576f)
-        val minGoldHits = (180f * scale).toInt().coerceAtLeast(80)
-        if (gHits < minGoldHits || gMaxX <= gMinX || gMaxY < gMinY) return null
-
-        // 4. Verify darker amber lower half directly beneath gold bar
-        var aHits = 0
-        var aMaxY = gMaxY
-        val ay0 = gMaxY
-        val ay1 = (gMaxY + (h * 0.085f).toInt()).coerceAtMost(h - 1)
-        var ay = ay0
-        while (ay <= ay1) {
-            var ax = gMinX
-            while (ax <= gMaxX) {
-                val p = bmp.getPixel(ax, ay)
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                if (r >= 100 && g >= 80 && b <= 80 && (r - b) >= 40 && (g - b) >= 30) {
-                    aHits += 1
-                    if (ay > aMaxY) aMaxY = ay
-                }
-                ax += 2
-            }
-            ay += 2
-        }
-        val minAmberHits = (140f * scale).toInt().coerceAtLeast(60)
-        if (aHits < minAmberHits) return null
-
-        // 5. Verify dark separation gap directly above button & sane button dimensions
-        var dk = 0
-        var dkt = 0
-        val dy0 = (gMinY - (h * 0.040f).toInt()).coerceAtLeast(0)
-        val dy1 = (gMinY - (h * 0.008f).toInt()).coerceAtLeast(dy0)
-        var dy = dy0
-        while (dy <= dy1) {
-            var dx = gMinX
-            while (dx <= gMaxX) {
-                val p = bmp.getPixel(dx, dy)
-                val r = (p shr 16) and 0xFF
-                val g = (p shr 8) and 0xFF
-                val b = p and 0xFF
-                dkt += 1
-                if (maxOf(r, g, b) < 75) dk += 1
-                dx += 4
-            }
-            dy += 2
-        }
-        if (dkt == 0 || (dk.toFloat() / dkt.toFloat()) < 0.60f) return null
-
-        val bw = (gMaxX - gMinX).toFloat() / w.toFloat()
-        val bh = (aMaxY - gMinY).toFloat() / h.toFloat()
-        if (bw < 0.055f || bw > 0.145f || bh < 0.045f || bh > 0.130f) return null
-
-        return ((gMinX + gMaxX) * 0.5f) to ((gMinY + aMaxY) * 0.5f)
-    }
-
-    private fun maybeDetectAndTapNatural(bmp: Bitmap): Boolean {
-        if (slot == "induk" || isPausedByUser || !autoSusunEnabled || !CapsaAutoTapService.isReady()) {
-            naturalSeenStreak = 0
-            return false
-        }
-        val now = System.currentTimeMillis()
-        if (isAutoArranging.get() || now - lastNaturalTapAt < 3500L) return false
-        val pt = findIdnNaturalButtonCenter(bmp)
-        if (pt == null) {
-            naturalSeenStreak = 0
-            return false
-        }
-        naturalSeenStreak += 1
-        if (naturalSeenStreak < 2) return true
-        naturalSeenStreak = 0
-        if (!isAutoArranging.compareAndSet(false, true)) return false
-        lastNaturalTapAt = now
-        val expectedGen = roundGeneration.get()
-        val srcW = bmp.width.coerceAtLeast(1)
-        val srcH = bmp.height.coerceAtLeast(1)
-        val (nx, ny) = toScreenTapPoint(pt.first.toInt(), pt.second.toInt(), srcW, srcH)
-        autoSusunExecutor.execute {
-            try {
-                mainHandler.post { removeStrategyPanelImmediate() }
-                updateFloatingCoin(lastCardsCount)
-                showTapDot(nx, ny, "#FACC15")
-                CapsaAutoTapService.tap(nx, ny, durationMs = 120L)
-                Thread.sleep(450L)
-                if (roundGeneration.get() == expectedGen && !isPausedByUser && CapsaAutoTapService.isReady()) {
-                    val chk = acquireFrameOrCached(useCacheIfEmpty = false)
-                    if (chk != null) {
-                        val again = findIdnNaturalButtonCenter(chk)
-                        val cw = chk.width.coerceAtLeast(1)
-                        val ch = chk.height.coerceAtLeast(1)
-                        chk.recycle()
-                        if (again != null) {
-                            val (rx, ry) = toScreenTapPoint(again.first.toInt(), again.second.toInt(), cw, ch)
-                            showTapDot(rx, ry, "#FACC15")
-                            CapsaAutoTapService.tap(rx, ry, durationMs = 120L)
-                        }
-                    }
-                }
-                lastAutoSusunDone = true
-                lastAutoSusunKey = "natural:$expectedGen"
-                lastArrangedSeriHandKey = "natural:$expectedGen"
-                lastAutoSusunStatus = "Kartu Spesial! Tombol NATURAL ditekan"
-                mainHandler.post {
-                    updateStatus("Kartu Spesial terdeteksi → Tombol NATURAL ditekan otomatis!")
-                }
-            } catch (_: Exception) {
-            } finally {
-                isAutoArranging.set(false)
-                updateFloatingCoin(lastCardsCount)
-            }
-        }
-        return true
-    }
-
     private fun isIdnFirstSlotFilled(bmp: Bitmap): Boolean {
         val w = bmp.width
         val h = bmp.height
@@ -5109,37 +4926,6 @@ class ScreenScanService : Service() {
                 liveBmpW = liveBmp.width.coerceAtLeast(1)
                 liveBmpH = liveBmp.height.coerceAtLeast(1)
                 sawArrangeModal = sawArrangeModal || isIdnLandscapeArrangeOpen(liveBmp)
-                val natPt = findIdnNaturalButtonCenter(liveBmp)
-                if (natPt != null) {
-                    val (nx, ny) = toScreenTapPoint(natPt.first.toInt(), natPt.second.toInt(), liveBmpW, liveBmpH)
-                    liveBmp.recycle()
-                    lastNaturalTapAt = System.currentTimeMillis()
-                    mainHandler.post { removeStrategyPanelImmediate() }
-                    showTapDot(nx, ny, "#FACC15")
-                    CapsaAutoTapService.tap(nx, ny, durationMs = 120L)
-                    Thread.sleep(450L)
-                    if (roundGeneration.get() == expectedGen && !isPausedByUser && CapsaAutoTapService.isReady()) {
-                        val chk = acquireFrameOrCached(useCacheIfEmpty = false)
-                        if (chk != null) {
-                            val again = findIdnNaturalButtonCenter(chk)
-                            val cw = chk.width.coerceAtLeast(1)
-                            val ch = chk.height.coerceAtLeast(1)
-                            chk.recycle()
-                            if (again != null) {
-                                val (rx, ry) = toScreenTapPoint(again.first.toInt(), again.second.toInt(), cw, ch)
-                                showTapDot(rx, ry, "#FACC15")
-                                CapsaAutoTapService.tap(rx, ry, durationMs = 120L)
-                            }
-                        }
-                    }
-                    lastAutoSusunKey = autoKey
-                    lastAutoSusunDone = true
-                    lastAutoSusunStatus = "Kartu Spesial! Tombol NATURAL ditekan"
-                    mainHandler.post {
-                        updateStatus("Kartu Spesial terdeteksi → Tombol NATURAL ditekan otomatis!")
-                    }
-                    return true
-                }
                 liveScreenPts.clear()
                 liveBmpPts.clear()
                 try {
@@ -5613,9 +5399,11 @@ class ScreenScanService : Service() {
                             lastKnownScanSeq = sSeq
                         } else if (sSeq != lastKnownScanSeq) {
                             lastKnownScanSeq = sSeq
-                            mainHandler.post {
-                                if (!isPausedByUser) {
-                                    captureAndSendFrame(force = true, manualTap = false)
+                            if (!isPausedByUser) {
+                                captureExecutor.execute {
+                                    if (!isPausedByUser) {
+                                        captureAndSendFrame(force = true, manualTap = false)
+                                    }
                                 }
                             }
                         }
@@ -5777,22 +5565,6 @@ class ScreenScanService : Service() {
             } catch (_: Exception) {}
             conn.disconnect()
         } catch (_: Exception) {}
-    }
-
-    private fun pollNaturalFromCached() {
-        if (slot == "induk" || isPausedByUser || isAutoArranging.get()) return
-        val now = System.currentTimeMillis()
-        if (now - lastNaturalCheckAt < 350L) return
-        lastNaturalCheckAt = now
-        val copy = synchronized(captureLock) {
-            val c = cachedScreenBmp
-            if (c != null && !c.isRecycled) c.copy(Bitmap.Config.ARGB_8888, false) else null
-        } ?: return
-        try {
-            maybeDetectAndTapNatural(copy)
-        } finally {
-            copy.recycle()
-        }
     }
 
     private fun pushCardsToIdnSeriRoom(cards: List<String>) {
@@ -6034,27 +5806,41 @@ class ScreenScanService : Service() {
                     flushPendingRetry()
                 }
                 if (triggerMode == "auto" || tableMode == "seri") {
-                    val stepMs = if (scanEngine == "local") 220L else 500L
+                    val stepMs = when {
+                        roundLocked -> 450L
+                        scanEngine == "local" -> 240L
+                        else -> 500L
+                    }
                     val minGap = if (scanEngine == "local") 160L else 3800L
-                    if (!isPausedByUser && !isScanning.get() && !isAutoArranging.get() && System.currentTimeMillis() - lastScanAt >= minGap) {
-                        checkFrameChange()
-                    } else if (!isPausedByUser && !isAutoArranging.get()) {
-                        pollNaturalFromCached()
+                    if (!isPausedByUser && !isScanning.get() && !isAutoArranging.get() &&
+                        System.currentTimeMillis() - lastScanAt >= minGap &&
+                        isPollingFrame.compareAndSet(false, true)
+                    ) {
+                        captureExecutor.execute {
+                            try {
+                                checkFrameChange()
+                            } finally {
+                                isPollingFrame.set(false)
+                            }
+                        }
                     }
                     mainHandler.postDelayed(this, stepMs)
                 } else {
-                    if (!isScanning.get() && !isAutoArranging.get()) {
-                        refreshCachedScreenFrame()
+                    if (!isScanning.get() && !isAutoArranging.get() && isPollingFrame.compareAndSet(false, true)) {
+                        captureExecutor.execute {
+                            try {
+                                refreshCachedScreenFrame()
+                            } finally {
+                                isPollingFrame.set(false)
+                            }
+                        }
                     }
-                    if (!isPausedByUser && !isAutoArranging.get()) {
-                        pollNaturalFromCached()
-                    }
-                    mainHandler.postDelayed(this, 300L)
+                    mainHandler.postDelayed(this, 350L)
                 }
             }
         }
         pollRunnable = r
-        mainHandler.postDelayed(r, 220L)
+        mainHandler.postDelayed(r, 240L)
     }
 
     private fun refreshCachedScreenFrame() {
@@ -6062,6 +5848,20 @@ class ScreenScanService : Service() {
         synchronized(captureLock) {
             cachedScreenBmp?.recycle()
             cachedScreenBmp = fresh
+        }
+        lastCacheCopyAt = System.currentTimeMillis()
+    }
+
+    private fun stashOrRecycleFrame(bmp: Bitmap, allowCache: Boolean) {
+        val now = System.currentTimeMillis()
+        if (allowCache && now - lastCacheCopyAt >= 700L) {
+            lastCacheCopyAt = now
+            synchronized(captureLock) {
+                cachedScreenBmp?.recycle()
+                cachedScreenBmp = bmp
+            }
+        } else {
+            bmp.recycle()
         }
     }
 
@@ -6072,6 +5872,7 @@ class ScreenScanService : Service() {
                 cachedScreenBmp?.recycle()
                 cachedScreenBmp = fresh.copy(Bitmap.Config.ARGB_8888, false)
             }
+            lastCacheCopyAt = System.currentTimeMillis()
             return fresh
         }
         if (!useCacheIfEmpty) return null
@@ -6112,15 +5913,10 @@ class ScreenScanService : Service() {
     }
 
     private fun checkFrameChange() {
-        if (isAutoArranging.get()) return
+        if (isAutoArranging.get() || isPausedByUser) return
         val fresh = acquireLatestBitmap()
-        if (fresh != null) {
-            synchronized(captureLock) {
-                cachedScreenBmp?.recycle()
-                cachedScreenBmp = fresh.copy(Bitmap.Config.ARGB_8888, false)
-            }
-        }
-        val allowCachedFallback = !roundLocked && (prevThumb == null || (lastCardsCount in 0..12 && System.currentTimeMillis() - lastScanAt >= 280L))
+        val nowCheck = System.currentTimeMillis()
+        val allowCachedFallback = !roundLocked && (prevThumb == null || (lastCardsCount in 0..12 && nowCheck - lastScanAt >= 300L))
         val bmp = fresh ?: if (allowCachedFallback) {
             synchronized(captureLock) {
                 val c = cachedScreenBmp
@@ -6128,27 +5924,18 @@ class ScreenScanService : Service() {
             }
         } else {
             null
-        }
-        if (bmp == null) {
-            pollNaturalFromCached()
-            return
-        }
+        } ?: return
 
         val thumb = Bitmap.createScaledBitmap(bmp, 32, 18, false)
         val pixels = IntArray(32 * 18)
         thumb.getPixels(pixels, 0, 32, 0, 0, 32, 18)
         thumb.recycle()
 
-        if (maybeDetectAndTapNatural(bmp)) {
-            bmp.recycle()
-            return
-        }
-
         val hasCards = LocalCardReader.hasWhiteCardAreaInThumb(pixels)
         val prev = prevThumb
         prevThumb = pixels
         if (!hasCards) {
-            bmp.recycle()
+            stashOrRecycleFrame(bmp, allowCache = !roundLocked)
             noCardsStreak += 1
             if (!roundLocked && noCardsStreak >= 3 && lastCardsCount != 0) {
                 lastCardsCount = 0
@@ -6175,7 +5962,6 @@ class ScreenScanService : Service() {
                 lastAutoSusunKey = ""
                 lastAutoSusunDone = false
                 lastAutoSusunStatus = ""
-                naturalSeenStreak = 0
                 lastArrangedSeriHandKey = ""
                 seriFailCount = 0
                 seriWaitFor3StartedAt = 0L
@@ -6332,7 +6118,7 @@ class ScreenScanService : Service() {
         if (avgDiff > 2.6 || (lastCardsCount in 0..12 && System.currentTimeMillis() - lastScanAt >= 280L)) {
             captureAndSendFrame(force = false, manualTap = false, preCapturedBmp = bmp)
         } else {
-            bmp.recycle()
+            stashOrRecycleFrame(bmp, allowCache = !roundLocked)
         }
     }
 
@@ -6672,6 +6458,7 @@ class ScreenScanService : Service() {
 
     override fun onDestroy() {
         cleanup()
+        captureExecutor.shutdownNow()
         triggerExecutor.shutdownNow()
         seriIoExecutor.shutdownNow()
         autoSusunExecutor.shutdownNow()
